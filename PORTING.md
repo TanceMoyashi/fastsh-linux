@@ -17,6 +17,7 @@
   ヘッダに著作権表示を保持、`NOTICE` に由来モジュール一覧を記載する。
   本プロジェクト自体のライセンスは Apache 2.0（`LICENSE`）とし、MIT 部分は上記で切り分ける。
 - 備考: 公開直前の再確認は次工程で行う（本記録は精査時点のもの）。
+- 再確認（private リポジトリ作成時）: **2026-12-08**、GitHub API で本家 `LICENSE` を再取得し、MIT License / Copyright (c) 2026 fastsh contributors のまま変更なしを確認。本家の最終 push は 2026-12-07 で、移植元 commit 以後の変更なし。
 
 ## ファイル別台帳
 

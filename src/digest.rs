@@ -10,6 +10,15 @@
 // handles BM25 query extraction, JSON skeletons, tables and build logs in
 // depth; here headings, log-level runs and repeated-line runs are the
 // section signals, which covers command output and logs on Linux).
+//
+// 0.1.3 follow-up to upstream v1.4.0 (commit
+// 109cd1fe2f0fdee8998b4e9c1cd88846546b2f88): the signal classifier
+// (SignalLevel / classify_signal_line
+// with word-boundary matching, zero-count suppression and CJK keywords)
+// is a code port of upstream output.rs at that commit, and the
+// diagnostics surfacing in smart_digest adapts upstream commit 46dae40
+// ("prioritize error blocks with context over warnings in log
+// compaction") to this reduced map-based digest.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -423,35 +432,301 @@ pub fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str) -> St
 // fold_compact (code port of upstream output::fold_compact)
 // ---------------------------------------------------------------------------
 
-fn is_critical_signal_line(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("failed")
-        || lower.contains("error")
-        || lower.contains("panic")
-        || lower.contains("warning:")
-        || lower.contains("traceback")
-        || lower.contains("assertion")
+// ---------------------------------------------------------------------------
+// Signal classification (code port of upstream output.rs at v1.4.0,
+// commit 109cd1fe2f0fdee8998b4e9c1cd88846546b2f88: SignalLevel,
+// classify_signal_line and its helpers replace the naive substring-based
+// is_critical_signal_line used up to 0.1.2). Improvements over the old
+// substring matching: keywords must sit on identifier word boundaries
+// ("terror" is not an error), zero counts are not failures ("0 failed",
+// "Errors: 0", "exit code 0"), build/test chatter shapes win over
+// keywords inside names ("Compiling error_handling" is chatter), and
+// errors are distinguished from warnings so digests can prioritize them.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum SignalLevel {
+    None,
+    Warning,
+    Error,
+}
+
+fn is_ident_word_boundary(raw_bytes: &[u8], lower_bytes: &[u8], pos: usize, end: usize) -> bool {
+    let left_ok = pos == 0
+        || (!lower_bytes[pos - 1].is_ascii_alphanumeric() && lower_bytes[pos - 1] != b'_')
+        || (raw_bytes[pos].is_ascii_uppercase() && raw_bytes[pos - 1].is_ascii_lowercase());
+    let right_ok = end >= lower_bytes.len()
+        || (!lower_bytes[end].is_ascii_alphanumeric() && lower_bytes[end] != b'_');
+    left_ok && right_ok
+}
+
+fn has_signal_word(trimmed: &str, lower: &str, kw: &str, suffixes: &[&str]) -> bool {
+    let raw_bytes = trimmed.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    if raw_bytes.len() != lower_bytes.len() {
+        return lower.contains(kw);
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(kw) {
+        let pos = start + rel;
+        let base_end = pos + kw.len();
+        for suf in suffixes {
+            if lower[base_end..].starts_with(suf) {
+                let end = base_end + suf.len();
+                if is_ident_word_boundary(raw_bytes, lower_bytes, pos, end) {
+                    return true;
+                }
+            }
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_keyword_outside_zero_count(
+    trimmed: &str,
+    lower: &str,
+    kw: &str,
+    allow_plural_s: bool,
+) -> bool {
+    let raw_bytes = trimmed.as_bytes();
+    let bytes = lower.as_bytes();
+    let same_len = raw_bytes.len() == bytes.len();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(kw) {
+        let pos = start + rel;
+        let mut after = pos + kw.len();
+        if allow_plural_s && bytes.get(after) == Some(&b's') {
+            after += 1;
+        }
+        if same_len && !is_ident_word_boundary(raw_bytes, bytes, pos, after) {
+            start = pos + 1;
+            continue;
+        }
+
+        // Ignore `<standalone '0'> <kw>` (e.g. "0 failed", "0 errors") while keeping "10 failed".
+        let mut preceded_by_zero = false;
+        let mut p = pos;
+        while p > 0 && (bytes[p - 1] == b' ' || bytes[p - 1] == b'\t') {
+            p -= 1;
+        }
+        if p > 0 && bytes[p - 1] == b'0' {
+            let before_zero_is_boundary = p < 2 || !bytes[p - 2].is_ascii_alphanumeric();
+            if before_zero_is_boundary {
+                preceded_by_zero = true;
+            }
+        }
+
+        // Ignore `<kw>[s][:|=] <standalone '0'>` (e.g. "Errors: 0", "failed: 0").
+        let mut followed_by_zero = false;
+        let mut q = pos + kw.len();
+        if q < bytes.len() && bytes[q] == b's' {
+            q += 1;
+        }
+        if q < bytes.len() && (bytes[q] == b':' || bytes[q] == b'=') {
+            q += 1;
+            while q < bytes.len() && (bytes[q] == b' ' || bytes[q] == b'\t') {
+                q += 1;
+            }
+            if q < bytes.len() && bytes[q] == b'0' {
+                let after_zero_is_boundary =
+                    q + 1 >= bytes.len() || !bytes[q + 1].is_ascii_alphanumeric();
+                if after_zero_is_boundary {
+                    followed_by_zero = true;
+                }
+            }
+        }
+
+        if !preceded_by_zero && !followed_by_zero {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
+fn contains_cjk_error_outside_zero(trimmed: &str, kw: &str) -> bool {
+    let mut start = 0usize;
+    while let Some(rel) = trimmed[start..].find(kw) {
+        let pos = start + rel;
+        let before = trimmed[..pos].trim_end();
+        let zero_prefixed = before
+            .strip_suffix('0')
+            .is_some_and(|rest| rest.chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric()))
+            || before.strip_suffix("0个").is_some_and(|rest| {
+                rest.chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric())
+            })
+            || before.ends_with('无')
+            || before.ends_with("没有");
+        if !zero_prefixed {
+            return true;
+        }
+        start = pos + kw.len();
+    }
+    false
+}
+
+fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
+    let prefix_match = trimmed.starts_with("Compiling ")
+        || trimmed.starts_with("Downloading ")
+        || trimmed.starts_with("Downloaded ")
+        || trimmed.starts_with("Updating ")
+        || trimmed.starts_with("Blocking waiting for file lock")
+        || trimmed.starts_with("Locking ")
+        || trimmed.starts_with("Fresh ")
+        || trimmed.starts_with("Checking ");
+    prefix_match
+        && !lower.contains("error:")
+        && !lower.contains("error[")
+        && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
+        && !has_signal_word(trimmed, lower, "fatal", &[""])
+        && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
+        && !lower.contains("warning:")
+}
+
+fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
+    let pass_shape = (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
+        || trimmed.starts_with("PASS ")
+        || trimmed.starts_with("PASSED ")
+        || trimmed.ends_with(" PASSED")
+        || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
+        || trimmed.starts_with("--- PASS")
+        || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
+        || trimmed.starts_with("✓ ");
+    pass_shape
+        && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
+        && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
+        && !lower.contains("error:")
+        && !has_signal_word(trimmed, lower, "traceback", &[""])
+        && !has_signal_word(trimmed, lower, "assertion", &["", "s"])
+}
+
+pub(crate) fn classify_signal_line_lower(trimmed: &str, lower: &str) -> SignalLevel {
+    if is_build_chatter_shape(trimmed, lower) || is_passing_test_shape(trimmed, lower) {
+        return SignalLevel::None;
+    }
+
+    let starts_hard = lower.starts_with("error")
+        || lower.starts_with("fatal")
+        || lower.starts_with("panic")
+        || lower.starts_with("fail")
+        || trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("--- FAIL ")
+        || trimmed.starts_with("● ")
+        || trimmed.starts_with("× ")
+        || trimmed.starts_with("✕ ");
+    let explicit_warning_prefix = !starts_hard
+        && !lower.contains("fatal error")
+        && !lower.contains(": error:")
+        && !lower.contains("error[")
+        && (lower.starts_with("warning:")
+            || lower.starts_with("warning[")
+            || lower.starts_with("warn:")
+            || lower.starts_with("warn ")
+            || lower.starts_with("[warn")
+            || lower.contains(": warning:")
+            || lower.contains(": warning ")
+            || lower.contains("] warn")
+            || trimmed.starts_with("警告")
+            || trimmed.starts_with("[警告"));
+    if explicit_warning_prefix {
+        return SignalLevel::Warning;
+    }
+
+    let has_exit_err = (lower.contains(" exit ")
+        || lower.contains("exit code")
+        || lower.contains("exit status"))
+        && !lower.contains("exit code 0")
+        && !lower.contains("exit code: 0")
+        && !lower.contains("exit status 0")
+        && !lower.contains("exit status: 0");
+
+    let is_hard = contains_keyword_outside_zero_count(trimmed, lower, "error", true)
+        || contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
+        || contains_keyword_outside_zero_count(trimmed, lower, "failure", true)
+        || has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
+        || has_signal_word(trimmed, lower, "traceback", &[""])
+        || has_signal_word(trimmed, lower, "assertion", &["", "s"])
+        || has_signal_word(trimmed, lower, "exception", &["", "s"])
+        || has_signal_word(trimmed, lower, "fatal", &[""])
+        || lower.contains("caused by:")
+        || has_signal_word(trimmed, lower, "segfault", &["", "ed"])
+        || lower.contains("segmentation fault")
+        || lower.contains("core dumped")
+        || lower.contains("stack overflow")
+        || lower.contains("out of memory")
+        || has_signal_word(trimmed, lower, "unhandled", &[""])
+        || has_signal_word(trimmed, lower, "aborted", &[""])
+        || lower.contains("abort trap")
+        || lower.contains("undefined reference")
+        || lower.contains("unresolved external")
+        || lower.contains("cannot find")
+        || lower.contains("no such file")
+        || lower.contains("permission denied")
+        || lower.contains("command not found")
+        || lower == "fail"
         || lower.starts_with("fail ")
-        || lower.contains(" exit ")
+        || lower.starts_with("fail:")
+        || lower.starts_with("fail\t")
+        || trimmed.starts_with("--- FAIL:")
+        || trimmed.starts_with("--- FAIL ")
+        || trimmed.starts_with("● ")
+        || trimmed.starts_with("× ")
+        || trimmed.starts_with("✕ ")
+        || lower.starts_with("err:")
+        || lower.starts_with("err ")
+        || lower.starts_with("[err]")
+        || trimmed.starts_with("E   ")
+        || has_exit_err
+        || contains_cjk_error_outside_zero(trimmed, "错误")
+        || trimmed.contains("异常")
+        || contains_cjk_error_outside_zero(trimmed, "失败")
+        || trimmed.contains("致命")
+        || trimmed.contains("报错")
+        || trimmed.contains("崩溃")
+        || contains_cjk_error_outside_zero(trimmed, "エラー")
+        || contains_cjk_error_outside_zero(trimmed, "失敗")
+        || trimmed.contains("例外")
+        || trimmed.contains("致命的");
+    if is_hard {
+        return SignalLevel::Error;
+    }
+
+    if lower.contains("warning:")
+        || lower.contains("[warn]")
+        || lower.contains("warn:")
+        || trimmed.contains("警告:")
+        || trimmed.contains("警告：")
+    {
+        return SignalLevel::Warning;
+    }
+
+    SignalLevel::None
+}
+
+pub(crate) fn classify_signal_line(trimmed: &str) -> SignalLevel {
+    if trimmed.is_empty() {
+        return SignalLevel::None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    classify_signal_line_lower(trimmed, &lower)
+}
+
+/// Backwards-compatible wrapper for the pre-0.1.3 boolean view: a line is
+/// "critical" when it classifies as an error or a warning.
+#[allow(dead_code)] // kept for parity with the pre-0.1.3 internal API
+fn is_critical_signal_line(trimmed: &str) -> bool {
+    classify_signal_line(trimmed) != SignalLevel::None
 }
 
 fn is_build_chatter(trimmed: &str) -> bool {
-    !is_critical_signal_line(trimmed)
-        && (trimmed.starts_with("Compiling ")
-            || trimmed.starts_with("Downloading ")
-            || trimmed.starts_with("Downloaded ")
-            || trimmed.starts_with("Updating ")
-            || trimmed.starts_with("Blocking waiting for file lock")
-            || trimmed.starts_with("Locking ")
-            || trimmed.starts_with("Fresh ")
-            || trimmed.starts_with("Checking "))
+    let lower = trimmed.to_ascii_lowercase();
+    is_build_chatter_shape(trimmed, &lower)
 }
 
 fn is_passing_test_line(trimmed: &str) -> bool {
-    !is_critical_signal_line(trimmed)
-        && ((trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
-            || trimmed.starts_with("PASS ")
-            || trimmed.starts_with("✓ "))
+    let lower = trimmed.to_ascii_lowercase();
+    is_passing_test_shape(trimmed, &lower)
 }
 
 /// Deterministic noise compressor: folds build/test chatter and exact
@@ -709,6 +984,175 @@ pub fn parse_sections(text: &str) -> Vec<Section> {
     sections
 }
 
+/// Position of the first occurrence of `kw` that sits on identifier word
+/// boundaries (same acceptance rule as has_signal_word), or None.
+fn find_signal_word(trimmed: &str, lower: &str, kw: &str, suffixes: &[&str]) -> Option<usize> {
+    let raw_bytes = trimmed.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    if raw_bytes.len() != lower_bytes.len() {
+        return None;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(kw) {
+        let pos = start + rel;
+        let base_end = pos + kw.len();
+        for suf in suffixes {
+            if lower[base_end..].starts_with(suf) {
+                let end = base_end + suf.len();
+                if is_ident_word_boundary(raw_bytes, lower_bytes, pos, end) {
+                    return Some(pos);
+                }
+            }
+        }
+        start = pos + 1;
+    }
+    None
+}
+
+/// Preview for a diagnostic entry: short lines verbatim; for long lines,
+/// a window centered on the first signal keyword, so the entry shows the
+/// error itself rather than an unrelated line head (upstream's "error
+/// blocks with context" idea, reduced to a single-line window).
+fn diag_preview(line: &str) -> String {
+    let t = line.trim();
+    if t.chars().count() <= 72 {
+        return t.to_string();
+    }
+    let lower = t.to_ascii_lowercase();
+    let mut anchor: Option<usize> = None;
+    // Anchor only on occurrences the classifier itself would accept
+    // (identifier word boundaries), never on substrings inside other
+    // words such as "error_handling" (fact-check 0.1.3 round 2).
+    for (kw, suffixes) in [
+        ("error", &["", "s"][..]),
+        ("fatal", &[""][..]),
+        ("panic", &["", "s", "ked", "king"][..]),
+        ("failed", &[""][..]),
+        ("failure", &["", "s"][..]),
+        ("exception", &["", "s"][..]),
+        ("traceback", &[""][..]),
+        ("warning", &["", "s"][..]),
+        ("warn", &["", "s", "ing"][..]),
+    ] {
+        if let Some(p) = find_signal_word(t, &lower, kw, suffixes) {
+            anchor = Some(anchor.map_or(p, |a: usize| a.min(p)));
+        }
+    }
+    if anchor.is_none() {
+        for kw in ["エラー", "失敗", "例外", "致命", "警告"] {
+            if let Some(p) = t.find(kw) {
+                anchor = Some(p);
+                break;
+            }
+        }
+    }
+    let Some(a) = anchor else {
+        return preview_of(t);
+    };
+    let start = floor_char_boundary(t, a.saturating_sub(16));
+    let end = ceil_char_boundary(t, (start + 68).min(t.len()));
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(&t[start..end]);
+    if end < t.len() {
+        out.push('…');
+    }
+    out
+}
+
+/// Render error/warning lines that fall OUTSIDE the lead excerpt, so the
+/// most actionable lines of a long log survive distillation even when
+/// they sit at the very end. Errors are rendered first and warnings only
+/// with the diagnostic budget that remains — the priority order of
+/// upstream commit 46dae40 ("prioritize error blocks with context over
+/// warnings in log compaction"), adapted to this map-based digest.
+/// `skip_lines` is the number of leading source lines already shown
+/// verbatim in the lead. Returns an empty string when there is nothing
+/// to surface or the budget is too small to be useful.
+fn render_diagnostics(lines: &[&str], skip_lines: usize, budget: usize) -> String {
+    if budget < 48 {
+        return String::new();
+    }
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut err_total = 0usize;
+    let mut warn_total = 0usize;
+    for (i, line) in lines.iter().enumerate() {
+        if i < skip_lines {
+            continue;
+        }
+        match classify_signal_line(line.trim()) {
+            SignalLevel::Error => {
+                err_total += 1;
+                if errors.len() < 12 {
+                    errors.push(format!("L{}: {}", i + 1, diag_preview(line)));
+                }
+            }
+            SignalLevel::Warning => {
+                warn_total += 1;
+                if warnings.len() < 6 {
+                    warnings.push(format!("L{}: {}", i + 1, diag_preview(line)));
+                }
+            }
+            SignalLevel::None => {}
+        }
+    }
+    if err_total == 0 && warn_total == 0 {
+        return String::new();
+    }
+    // Assemble errors first; drop warning entries, then error entries,
+    // from the tail until the block fits its budget.
+    loop {
+        let mut out = String::new();
+        if err_total > 0 {
+            out.push_str(&format!("--- errors ({err_total}) ---\n"));
+            out.push_str(&errors.join("\n"));
+            if err_total > errors.len() {
+                out.push_str(&format!("\n(+{} more)", err_total - errors.len()));
+            }
+        }
+        if warn_total > 0 && !warnings.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("--- warnings ({warn_total}) ---\n"));
+            out.push_str(&warnings.join("\n"));
+            if warn_total > warnings.len() {
+                out.push_str(&format!("\n(+{} more)", warn_total - warnings.len()));
+            }
+        }
+        if out.len() <= budget {
+            return out;
+        }
+        // Warnings always yield before errors: trim or drop the warning
+        // block before touching error entries, so a fitting error block
+        // is never discarded just because a warning came with it
+        // (fact-check 0.1.3 round 1).
+        if warnings.len() > 1 {
+            warnings.pop();
+        } else if !warnings.is_empty() {
+            warnings.clear();
+        } else if errors.len() > 1 {
+            // Drop the single longest entry rather than the tail one:
+            // one oversized preview must not starve later, fitting
+            // errors out of the block entirely (fact-check 0.1.3
+            // round 2). The "(+N more)" count stays truthful because
+            // it is derived from err_total.
+            let longest = errors
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, e)| e.len())
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+            errors.remove(longest);
+        } else {
+            return String::new();
+        }
+    }
+}
+
 /// Render the structural map for `text`, following upstream's format:
 /// a lead excerpt, then `--- map (N lines · MB) ---` with one
 /// `L<start>-<end> <heading>` line per section.
@@ -731,7 +1175,7 @@ pub fn smart_digest(text: &str, budget_bytes: usize) -> String {
     }
     let sections = parse_sections(text);
     // Lead: first section verbatim (or first ~36% of budget).
-    let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
+    let lead_budget = (budget_bytes.saturating_mul(36) / 100).min(5_500);
     let lead_end_byte = {
         let mut acc = 0usize;
         let mut end = text.len();
@@ -745,10 +1189,29 @@ pub fn smart_digest(text: &str, budget_bytes: usize) -> String {
         end
     };
     let lead = truncate_utf8_fence_safe(text[..lead_end_byte].trim(), lead_budget);
-    // Source lines fully covered by the lead, counted on the SOURCE bytes
-    // (rendered-line counting miscounts when the first line is clipped)
-    // (fact-check round 2, finding 10).
-    let lead_lines = text[..lead_end_byte].matches('\n').count().max(1);
+    let all_lines: Vec<&str> = text.lines().collect();
+    // Source lines FULLY covered by the rendered lead: lines terminated
+    // by '\n' in the lead, plus the final line when it matches its
+    // source line in full. Counting source bytes alone (the pre-0.1.3
+    // approach from fact-check round 2, finding 10) overcounts when the
+    // fence-safe truncation clips the lead's last line — a clipped line
+    // is only partially shown, so neither the map skip nor diagnostics
+    // may treat it as covered (fact-check 0.1.3 round 1).
+    let lead_lines = {
+        let mut n = lead.matches('\n').count();
+        if !lead.is_empty() {
+            let last = lead.rsplit('\n').next().unwrap_or("");
+            let src = all_lines.get(n).copied().unwrap_or("");
+            // The lead text was trimmed, so compare against the source
+            // line with trailing whitespace removed as well; otherwise a
+            // fully shown line that merely ends in spaces would count
+            // as clipped (fact-check 0.1.3 round 2).
+            if last == src.trim_end() {
+                n += 1;
+            }
+        }
+        n
+    };
     let mut map = String::new();
     for s in &sections {
         if s.end_line <= lead_lines && sections.len() > 1 {
@@ -756,9 +1219,18 @@ pub fn smart_digest(text: &str, budget_bytes: usize) -> String {
         }
         map.push_str(&format!("L{}-{} {}\n", s.start_line, s.end_line, s.heading));
     }
+    // Diagnostics (errors first, then warnings) from beyond the lead,
+    // capped at ~22% of the budget, so failures near the end of a long
+    // log are visible without a retrieval round-trip.
+    let diag_budget = (budget_bytes.saturating_mul(22) / 100).min(2_000);
+    let diag = render_diagnostics(&all_lines, lead_lines, diag_budget);
     let header = format!("--- map ({total_lines} lines · {}B) ---\n", text.len());
     let mut out = String::new();
     out.push_str(&lead);
+    if !diag.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&diag);
+    }
     if !map.is_empty() {
         out.push_str("\n\n");
         out.push_str(&header);
@@ -948,6 +1420,167 @@ mod tests {
         assert!(extract_find(doc, "error", 10).contains("L5:"));
         assert!(extract_section(doc, "Beta", 8_800).contains("three error here"));
         assert!(extract_section(doc, "Gamma", 8_800).contains("no section"));
+    }
+
+    #[test]
+    fn classify_distinguishes_errors_warnings_and_noise() {
+        assert_eq!(classify_signal_line("error: boom"), SignalLevel::Error);
+        assert_eq!(
+            classify_signal_line("warning: careful"),
+            SignalLevel::Warning
+        );
+        assert_eq!(classify_signal_line("plain info line"), SignalLevel::None);
+        // Word boundaries: keywords inside other words are not signals.
+        assert_eq!(
+            classify_signal_line("terror at the disco"),
+            SignalLevel::None
+        );
+        assert_eq!(
+            classify_signal_line("error_handling module loaded"),
+            SignalLevel::None
+        );
+        // Zero counts are not failures.
+        assert_eq!(
+            classify_signal_line("test result: ok. 120 passed; 0 failed"),
+            SignalLevel::None
+        );
+        assert_eq!(classify_signal_line("Errors: 0"), SignalLevel::None);
+        assert_eq!(
+            classify_signal_line("process exited with exit code 0"),
+            SignalLevel::None
+        );
+        assert_eq!(
+            classify_signal_line("process exited with exit code 1"),
+            SignalLevel::Error
+        );
+        // Chatter shapes win over keywords inside crate names.
+        assert_eq!(
+            classify_signal_line("Compiling error_handling v1.0"),
+            SignalLevel::None
+        );
+        // CJK keywords (upstream v1.4.0 classifier).
+        assert_eq!(
+            classify_signal_line("エラーが発生しました"),
+            SignalLevel::Error
+        );
+        assert_eq!(
+            classify_signal_line("警告: 容量が少なくなっています"),
+            SignalLevel::Warning
+        );
+    }
+
+    #[test]
+    fn fold_compact_folds_chatter_with_signal_words_in_names() {
+        // Up to 0.1.2 the substring "error" made these lines "critical",
+        // so a run of them was never folded as build chatter.
+        let mut s = String::new();
+        for _ in 0..10 {
+            s.push_str("Compiling error_handling v1.0\n");
+        }
+        let out = fold_compact(&s);
+        assert!(
+            out.contains("[folded 10 build/compile progress lines]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn digest_surfaces_errors_beyond_the_lead() {
+        let mut log = String::new();
+        for i in 0..300 {
+            log.push_str(&format!(
+                "2026-01-01T00:{:02}:{:02} INFO worker tick {i} padding\n",
+                (i / 60) % 60,
+                i % 60
+            ));
+        }
+        log.push_str("2026-01-01T01:00:00 ERROR disk full on /dev/sda\n");
+        let out = smart_digest(&log, 4_000);
+        assert!(out.len() <= 4_000, "digest {} bytes", out.len());
+        assert!(out.contains("--- errors (1) ---"), "{out}");
+        assert!(out.contains("L301:"), "{out}");
+        assert!(out.contains("--- map ("), "{out}");
+    }
+
+    #[test]
+    fn digest_surfaces_warnings_and_ranks_errors_first() {
+        let mut log = String::new();
+        for i in 0..300 {
+            log.push_str(&format!(
+                "2026-01-01T00:{:02}:{:02} INFO worker tick {i} padding\n",
+                (i / 60) % 60,
+                i % 60
+            ));
+        }
+        log.push_str("2026-01-01T01:00:00 warning: cache almost full\n");
+        log.push_str("2026-01-01T01:00:01 ERROR disk full on /dev/sda\n");
+        let out = smart_digest(&log, 4_000);
+        assert!(out.contains("--- warnings (1) ---"), "{out}");
+        assert!(out.contains("--- errors (1) ---"), "{out}");
+        let e = out.find("--- errors").unwrap();
+        let w = out.find("--- warnings").unwrap();
+        assert!(e < w, "errors must render before warnings: {out}");
+    }
+
+    #[test]
+    fn digest_tiny_budget_keeps_error_over_warning() {
+        // Budget 300 -> diagnostic budget 66B: the warning block must
+        // yield so the fitting error block survives (fact-check 0.1.3
+        // round 1).
+        let mut log = String::new();
+        for i in 0..25 {
+            match i + 1 {
+                19 => log.push_str("warning: cache almost full\n"),
+                20 => log.push_str("error: disk full\n"),
+                n => log.push_str(&format!("2026-01-01T00:00 INFO tick {n} pad\n")),
+            }
+        }
+        let out = smart_digest(&log, 300);
+        assert!(out.len() <= 300, "digest {} bytes", out.len());
+        assert!(out.contains("--- errors (1) ---"), "{out}");
+        assert!(out.contains("L20:"), "{out}");
+        assert!(!out.contains("--- warnings"), "{out}");
+    }
+
+    #[test]
+    fn digest_surfaces_error_on_clipped_first_line() {
+        // The first line exceeds the lead budget (108B) and its ERROR
+        // keyword starts past the clip point: the lead shows only x's.
+        // Diagnostics must not treat the line as covered, and the
+        // diagnostic preview must window onto the keyword itself
+        // (fact-check 0.1.3 rounds 1-2).
+        let mut log = format!("{} ERROR disk full\n", "x".repeat(110));
+        for i in 0..40 {
+            log.push_str(&format!("2026-01-01T00:00 INFO tick {i} pad\n"));
+        }
+        let out = smart_digest(&log, 300);
+        assert!(out.len() <= 300, "digest {} bytes", out.len());
+        assert!(out.contains("--- errors (1) ---"), "{out}");
+        assert!(out.contains("L1:"), "{out}");
+        let diag_start = out.find("--- errors (1) ---").unwrap();
+        let diag_block = out[diag_start..].split("--- map").next().unwrap();
+        assert!(
+            diag_block.contains("ERROR disk full"),
+            "diagnostic preview must show the error itself: {diag_block}"
+        );
+    }
+
+    #[test]
+    fn digest_oversized_entry_does_not_starve_later_error() {
+        // The first error's preview is oversized; the later short error
+        // fits together with the "(+1 more)" note and must survive
+        // (fact-check 0.1.3 round 2).
+        let mut log = String::new();
+        for i in 0..10 {
+            log.push_str(&format!("2026-01-01T00:00 INFO tick {i} pad pad pad\n"));
+        }
+        log.push_str(&format!("{} ERROR boom {}\n", "x".repeat(50), "y".repeat(50)));
+        log.push_str("error: disk full\n");
+        let out = smart_digest(&log, 300);
+        assert!(out.len() <= 300, "digest {} bytes", out.len());
+        assert!(out.contains("--- errors (2) ---"), "{out}");
+        assert!(out.contains("L12: error: disk full"), "{out}");
+        assert!(out.contains("(+1 more)"), "{out}");
     }
 
     #[test]

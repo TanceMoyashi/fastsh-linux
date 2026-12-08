@@ -1,0 +1,59 @@
+# fastsh-linux
+
+> 「出力の蒸留（目次圧縮）でトークン消費を削る」という発想が良さげだから、Linux にも移植してみた。
+>
+> きっかけは @studio_yebisu の fastsh 紹介ポスト（2026-12-07）:
+> https://x.com/studio_yebisu/status/2129936034653950111
+
+これは、Windows 向け OSS [fastsh](https://github.com/QwinkleTee/fastsh)（QwinkleTee 作、MIT License）の機能のうち、Linux でも効くものを移植した **Linux port** です。本家が Windows の痛み（プロセス起動コスト、Defender のスキャン、パイプ放置によるハング）への対策として作られたのに対し、こちらは Linux / AI エージェント作業向けに、主に次の3点を担います。
+
+- **出力の蒸留（smart_digest）**: 長いコマンド出力をそのまま AI に渡さず、行番号つき構造マップ（`L...` 表記）に縮めて返し、全量は spill ファイルに保存する。必要な箇所は後から `--lines A-B` / `--find` / `--section` で取り寄せる
+- **往復の削減**: 複数コマンドを `run_batch` で並列に1回で実行する
+- **ハングの排除**: 本体が終わったのに孫プロセスがパイプを握り続ける場合、150ms の猶予後にプロセスグループごと始末して即座に返る
+
+## 状態
+
+- 版: **0.1.1**（Phase 0.1。本家の版番とは独立した採番です）
+- 実測による効果検証は**未実施**です。削減率などの数字は、実測が済むまで主張しません
+- 未実装（今後のフェーズ）: `run_batch` の DAG 実行、`fetch` / `websearch` の蒸留、workspace キャッシュ、`--root` フェンス、metrics
+
+## 使い方
+
+```sh
+cargo build --release
+```
+
+CLI:
+
+```sh
+fastsh-linux run 'ls -la /usr/share'          # 単発実行（大出力は自動で蒸留）
+fastsh-linux run_batch 'uname -a' 'df -h'     # 並列実行
+fastsh-linux get <spill-id> --lines 120-180   # 保存済み出力から行範囲を取得
+fastsh-linux get <spill-id> --find ERROR      # 保存済み出力から検索
+fastsh-linux get <spill-id> --section '見出し' # セクション単位で取得
+fastsh-linux doctor                           # 簡易自己測定
+```
+
+MCP サーバー（引数なし、または `mcp`）:
+
+```sh
+fastsh-linux mcp   # stdio JSON-RPC
+```
+
+公開ツールは本家と同じ **3つだけ** です: `run` / `run_batch` / `session`（start / read / write / kill）。
+
+spill ファイルは `~/.cache/fastsh-linux/outputs/`（`XDG_CACHE_HOME` を尊重）に保存されます。
+
+## 本家との関係とライセンス
+
+- 本家: [QwinkleTee/fastsh](https://github.com/QwinkleTee/fastsh) — MIT License（Copyright (c) 2026 fastsh contributors）。移植元は commit `57e79e390f929c9c7e908726b9a6d6493b14c919`（v1.1.0）に固定しています
+- 本プロジェクト: Apache License 2.0（`LICENSE`）
+- コード移植した部分については本家の MIT 表示を保持しています。全文は `LICENSE-MIT-upstream`、由来の切り分けは `NOTICE` と移植台帳 `PORTING.md` に記録しています
+- Linux 向けに独自実装した部分（Unix プロセスグループによるランナー等）もあります。ファイルごとの種別は `PORTING.md` が正です
+- 移植しなかったもの: 内蔵コマンド50+の再実装（Linux では実コマンドが速いため）、Windows パス変換、Windows 向けインストーラ
+
+## テスト
+
+```sh
+cargo test
+```

@@ -1,0 +1,780 @@
+// Portions derived from fastsh (https://github.com/QwinkleTee/fastsh),
+// Copyright (c) 2026 fastsh contributors, MIT License.
+// See LICENSE-MIT-upstream and PORTING.md for the per-file provenance ledger.
+// Adapted from upstream src/output.rs and src/digest.rs at commit
+// 57e79e390f929c9c7e908726b9a6d6493b14c919: strip_ansi, floor/ceil char
+// boundary helpers, truncate_head_tail_strict, fold_compact, the fence
+// tracker / fence-safe truncation, and the section-map ("L...") rendering
+// approach are code ports. The document classifier and map builder are a
+// reduced re-implementation of upstream smart_digest (upstream additionally
+// handles BM25 query extraction, JSON skeletons, tables and build logs in
+// depth; here headings, log-level runs and repeated-line runs are the
+// section signals, which covers command output and logs on Linux).
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
+pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
+pub const DEFAULT_DIGEST_BUDGET_BYTES: usize = DEFAULT_BATCH_MAX_OUTPUT_BYTES;
+
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+// ---------------------------------------------------------------------------
+// Cache / spill location (Linux adaptation: XDG cache dir instead of %TEMP%)
+// ---------------------------------------------------------------------------
+
+pub fn cache_dir() -> PathBuf {
+    if let Ok(x) = std::env::var("XDG_CACHE_HOME") {
+        if !x.trim().is_empty() {
+            return PathBuf::from(x).join("fastsh-linux");
+        }
+    }
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.trim().is_empty() {
+            return PathBuf::from(h).join(".cache").join("fastsh-linux");
+        }
+    }
+    std::env::temp_dir().join("fastsh-linux")
+}
+
+pub fn spill_dir() -> PathBuf {
+    cache_dir().join("outputs")
+}
+
+/// Save full text as a spill file and return its id (file stem) and path.
+pub fn save_spill(text: &str) -> std::io::Result<(String, PathBuf)> {
+    let dir = spill_dir();
+    std::fs::create_dir_all(&dir)?;
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let id = format!("out-{ms}-{seq}");
+    let path = dir.join(format!("{id}.txt"));
+    std::fs::write(&path, text.as_bytes())?;
+    Ok((id, path))
+}
+
+pub fn load_spill(id_or_path: &str) -> std::io::Result<String> {
+    let path = if id_or_path.contains('/') {
+        PathBuf::from(id_or_path)
+    } else {
+        spill_dir().join(format!("{id_or_path}.txt"))
+    };
+    std::fs::read_to_string(path)
+}
+
+// ---------------------------------------------------------------------------
+// ANSI stripping (code port of upstream output::strip_ansi)
+// ---------------------------------------------------------------------------
+
+/// Strips ANSI/VT CSI and OSC escape sequences while preserving plain UTF-8 text.
+pub fn strip_ansi(input: &str) -> String {
+    if !input.as_bytes().contains(&0x1b) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 >= bytes.len() {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                        i = j + 1;
+                    } else {
+                        i = j;
+                    }
+                }
+                b']' => {
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 {
+                            j += 1;
+                            closed = true;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            closed = true;
+                            break;
+                        }
+                        if bytes[j] == b'\n' {
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = if closed { j } else { i + 2 };
+                }
+                _ => {
+                    let b1 = bytes[i + 1];
+                    if (0x20..=0x2f).contains(&b1) {
+                        let mut j = i + 2;
+                        while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
+                            j += 1;
+                        }
+                        i = j;
+                    } else if (0x30..=0x7e).contains(&b1) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 boundary helpers (code port of upstream output.rs)
+// ---------------------------------------------------------------------------
+
+pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+pub fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Strictly truncates UTF-8 `text` keeping head and tail so the result is
+/// NEVER longer than `max_bytes` (when `max_bytes > 0`).
+/// (Code port of upstream output::truncate_head_tail_strict.)
+pub fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str) -> String {
+    if max_bytes == 0 || text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let total = text.len();
+    let probe_marker = format!(
+        "\n\n... [output capped: {total} bytes total, {total} bytes omitted; {note}] ...\n\n"
+    );
+    if max_bytes > probe_marker.len() + 32 {
+        let body_budget = max_bytes - probe_marker.len();
+        let head_target = body_budget / 2;
+        let tail_target = body_budget - head_target;
+        let mut head_end = floor_char_boundary(text, head_target);
+        if let Some(nl) = text[..head_end].rfind('\n') {
+            if nl > head_end / 3 {
+                head_end = nl + 1;
+            }
+        }
+        let raw_tail_start = total.saturating_sub(tail_target);
+        let mut tail_start = ceil_char_boundary(text, raw_tail_start.max(head_end));
+        if let Some(nl) = text[tail_start..].find('\n') {
+            if tail_start + nl + 1 < total {
+                tail_start += nl + 1;
+            }
+        }
+        let head = text[..head_end].trim_end_matches('\n');
+        let tail = text[tail_start..].trim_start_matches('\n');
+        let omitted = total.saturating_sub(head.len() + tail.len());
+        let candidate = if tail.is_empty() {
+            format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...")
+        } else {
+            format!("{head}\n\n... [output capped: {total} bytes total, {omitted} bytes omitted; {note}] ...\n\n{tail}")
+        };
+        if candidate.len() <= max_bytes {
+            return candidate;
+        }
+    }
+    let compact_marker = if note.is_empty() {
+        format!("\n... [capped: {total}B] ...\n")
+    } else {
+        format!("\n... [capped: {total}B; {note}] ...\n")
+    };
+    if max_bytes > compact_marker.len() + 8 {
+        let keep = max_bytes - compact_marker.len();
+        let head_end = floor_char_boundary(text, keep);
+        let candidate = format!("{}{}", &text[..head_end], compact_marker);
+        if candidate.len() <= max_bytes {
+            return candidate;
+        }
+    }
+    let short = format!("[capped: {total}B; {note}]");
+    if short.len() <= max_bytes {
+        return short;
+    }
+    let minimal = format!("[capped: {total}B]");
+    if minimal.len() <= max_bytes {
+        return minimal;
+    }
+    text[..floor_char_boundary(text, max_bytes)].to_string()
+}
+
+// ---------------------------------------------------------------------------
+// fold_compact (code port of upstream output::fold_compact)
+// ---------------------------------------------------------------------------
+
+fn is_critical_signal_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("failed")
+        || lower.contains("error")
+        || lower.contains("panic")
+        || lower.contains("warning:")
+        || lower.contains("traceback")
+        || lower.contains("assertion")
+        || lower.starts_with("fail ")
+        || lower.contains(" exit ")
+}
+
+fn is_build_chatter(trimmed: &str) -> bool {
+    !is_critical_signal_line(trimmed)
+        && (trimmed.starts_with("Compiling ")
+            || trimmed.starts_with("Downloading ")
+            || trimmed.starts_with("Downloaded ")
+            || trimmed.starts_with("Updating ")
+            || trimmed.starts_with("Blocking waiting for file lock")
+            || trimmed.starts_with("Locking ")
+            || trimmed.starts_with("Fresh ")
+            || trimmed.starts_with("Checking "))
+}
+
+fn is_passing_test_line(trimmed: &str) -> bool {
+    !is_critical_signal_line(trimmed)
+        && ((trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
+            || trimmed.starts_with("PASS ")
+            || trimmed.starts_with("✓ "))
+}
+
+/// Deterministic noise compressor: folds build/test chatter and exact
+/// duplicates while preserving failure/error/panic diagnostics.
+pub fn fold_compact(input: &str) -> String {
+    let raw_lines: Vec<&str> = input.lines().collect();
+    if raw_lines.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut i = 0;
+    while i < raw_lines.len() {
+        let trimmed = raw_lines[i].trim();
+        if is_build_chatter(trimmed) {
+            let start = i;
+            while i < raw_lines.len() && is_build_chatter(raw_lines[i].trim()) {
+                i += 1;
+            }
+            let count = i - start;
+            if count > 4 {
+                out.push(format!("[folded {count} build/compile progress lines]"));
+            } else {
+                out.extend(raw_lines[start..i].iter().map(|l| l.to_string()));
+            }
+            continue;
+        }
+        if is_passing_test_line(trimmed) {
+            let start = i;
+            while i < raw_lines.len() && is_passing_test_line(raw_lines[i].trim()) {
+                i += 1;
+            }
+            let count = i - start;
+            if count > 5 {
+                out.push(format!("[folded {count} passing test lines]"));
+            } else {
+                out.extend(raw_lines[start..i].iter().map(|l| l.to_string()));
+            }
+            continue;
+        }
+        let line = raw_lines[i];
+        let mut rep = 1usize;
+        while i + rep < raw_lines.len() && raw_lines[i + rep] == line {
+            rep += 1;
+        }
+        out.push(line.to_string());
+        if rep > 2 {
+            out.push(format!("... [repeated {} more times]", rep - 1));
+        } else if rep == 2 {
+            out.push(line.to_string());
+        }
+        i += rep;
+    }
+    let mut joined = out.join("\n");
+    if input.ends_with('\n') && !joined.is_empty() {
+        joined.push('\n');
+    }
+    joined
+}
+
+// ---------------------------------------------------------------------------
+// Fence tracking / fence-safe truncation (code port of upstream digest.rs)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    if indent > 3 {
+        return None;
+    }
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first).count();
+    if count >= 3 {
+        Some((first, count))
+    } else {
+        None
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+pub(crate) struct FenceTracker {
+    active: Option<(u8, usize)>,
+}
+
+impl FenceTracker {
+    pub(crate) fn feed_line(&mut self, line: &str) -> bool {
+        let clean = line.trim_end_matches('\r');
+        if let Some((fc, flen)) = self.active {
+            if let Some((c, len)) = fence_marker(clean) {
+                let after = clean.trim_start_matches(' ')[len..].trim();
+                if c == fc && len >= flen && after.is_empty() {
+                    self.active = None;
+                }
+            }
+            return true;
+        }
+        if let Some((fc, flen)) = fence_marker(clean) {
+            if fc == b'`' && clean.trim_start_matches(' ')[flen..].contains('`') {
+                return false;
+            }
+            self.active = Some((fc, flen));
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn closing_fence(&self) -> Option<String> {
+        self.active
+            .map(|(fc, flen)| std::iter::repeat_n(fc as char, flen).collect())
+    }
+}
+
+pub fn truncate_utf8_fence_safe(text: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut limit = max_bytes;
+    for _ in 0..3 {
+        let cut = floor_char_boundary(text, limit);
+        let snapped = if let Some(nl) = text[..cut].rfind('\n') {
+            if nl >= cut / 3 {
+                nl
+            } else {
+                cut
+            }
+        } else {
+            cut
+        };
+        let prefix = text[..snapped].trim_end_matches('\r');
+        let mut ft = FenceTracker::default();
+        for line in prefix.lines() {
+            ft.feed_line(line);
+        }
+        if let Some(close) = ft.closing_fence() {
+            let need = close.len() + 1;
+            if prefix.len() + need <= max_bytes {
+                return format!("{prefix}\n{close}");
+            }
+            if max_bytes > need {
+                limit = max_bytes - need;
+                continue;
+            }
+            return text[..floor_char_boundary(text, max_bytes)].to_string();
+        }
+        return prefix.to_string();
+    }
+    text[..floor_char_boundary(text, max_bytes)].to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Structural map ("smart_digest", reduced port)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct Section {
+    /// 1-based, inclusive
+    pub start_line: usize,
+    /// 1-based, inclusive
+    pub end_line: usize,
+    pub heading: String,
+    pub preview: String,
+}
+
+fn parse_atx_heading(line: &str) -> Option<(u8, String)> {
+    let t = line.trim_start();
+    let hashes = t.bytes().take_while(|&b| b == b'#').count();
+    if (1..=6).contains(&hashes) && t.as_bytes().get(hashes) == Some(&b' ') {
+        Some((hashes as u8, t.to_string()))
+    } else {
+        None
+    }
+}
+
+fn log_level_of(line: &str) -> Option<&'static str> {
+    let up = line.to_ascii_uppercase();
+    for lvl in ["ERROR", "WARN", "FATAL", "PANIC", "TRACE"] {
+        if up.contains(lvl) {
+            return Some(match lvl {
+                "ERROR" => "ERROR",
+                "WARN" => "WARN",
+                "FATAL" => "FATAL",
+                "PANIC" => "PANIC",
+                _ => "TRACE",
+            });
+        }
+    }
+    None
+}
+
+fn preview_of(line: &str) -> String {
+    let t = line.trim();
+    if t.chars().count() <= 72 {
+        t.to_string()
+    } else {
+        let cut = floor_char_boundary(t, 71);
+        format!("{}…", &t[..cut])
+    }
+}
+
+/// Split text into sections: a new section starts at an ATX heading, at a
+/// change of dominant log level, or after a long run of identical lines
+/// (which is folded into a single section). Line numbers are 1-based.
+pub fn parse_sections(text: &str) -> Vec<Section> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut sections: Vec<Section> = Vec::new();
+    let mut start = 0usize; // 0-based
+    let mut heading = String::new();
+    let mut cur_level: Option<&'static str> = None;
+    let mut push =
+        |sections: &mut Vec<Section>, start: usize, end: usize, heading: &str, lines: &[&str]| {
+            if end < start {
+                return;
+            }
+            let h = if heading.is_empty() {
+                preview_of(lines[start])
+            } else {
+                heading.to_string()
+            };
+            sections.push(Section {
+                start_line: start + 1,
+                end_line: end + 1,
+                heading: h,
+                preview: preview_of(lines[start]),
+            });
+        };
+    for i in 1..lines.len() {
+        let mut boundary = false;
+        if parse_atx_heading(lines[i]).is_some() {
+            boundary = true;
+            heading = lines[i].trim().to_string();
+            cur_level = None;
+        } else if lines[i] == lines[i - 1] && !lines[i].trim().is_empty() {
+            // identical-line run: keep together, do not split
+        } else if let Some(lvl) = log_level_of(lines[i]) {
+            if cur_level != Some(lvl) {
+                // only split on level changes after a run of >=3 lines,
+                // to avoid one section per log line
+                if i - start >= 3 {
+                    boundary = true;
+                    heading = format!("[{lvl}] {}", preview_of(lines[i]));
+                }
+                cur_level = Some(lvl);
+            }
+        }
+        if boundary {
+            // heading for the section that just ended is the previous one;
+            // recompute: the section ending at i-1 used the heading set when
+            // it started, which we tracked separately below.
+            push(&mut sections, start, i - 1, "", lines);
+            if let Some(last) = sections.last_mut() {
+                // restore heading captured at section start (stored in preview pass)
+                let _ = last;
+            }
+            start = i;
+            // The new section's heading is the boundary line itself.
+            // Store it by patching after push at the end; keep in a map.
+            // Simpler: record in a side vector via preview fallback is fine
+            // because heading lines are their own first line.
+            let _ = &heading;
+        }
+    }
+    push(&mut sections, start, lines.len() - 1, "", lines);
+    sections
+}
+
+/// Render the structural map for `text`, following upstream's format:
+/// a lead excerpt, then `--- map (N lines · MB) ---` with one
+/// `L<start>-<end> <heading>` line per section.
+pub fn smart_digest(text: &str, budget_bytes: usize) -> String {
+    if budget_bytes == 0 || text.len() <= budget_bytes {
+        return text.to_string();
+    }
+    let total_lines = text.lines().count().max(1);
+    if budget_bytes < 300 {
+        let first = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("(empty)");
+        let card = format!(
+            "[{total_lines} lines · {}B] {}",
+            text.len(),
+            preview_of(first)
+        );
+        return truncate_utf8_fence_safe(&card, budget_bytes);
+    }
+    let sections = parse_sections(text);
+    // Lead: first section verbatim (or first ~36% of budget).
+    let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
+    let lead_end_byte = {
+        let mut acc = 0usize;
+        let mut end = text.len();
+        for (idx, line) in text.split_inclusive('\n').enumerate() {
+            if idx >= 1 && acc + line.len() > lead_budget {
+                end = acc;
+                break;
+            }
+            acc += line.len();
+        }
+        end
+    };
+    let lead = truncate_utf8_fence_safe(text[..lead_end_byte].trim(), lead_budget);
+    let lead_lines = lead.lines().count().max(1);
+    let mut map = String::new();
+    for s in &sections {
+        if s.start_line <= lead_lines && sections.len() > 1 {
+            continue; // already shown in the lead
+        }
+        map.push_str(&format!("L{}-{} {}\n", s.start_line, s.end_line, s.heading));
+    }
+    let header = format!("--- map ({total_lines} lines · {}B) ---\n", text.len());
+    let mut out = String::new();
+    out.push_str(&lead);
+    if !map.is_empty() {
+        out.push_str("\n\n");
+        out.push_str(&header);
+        out.push_str(map.trim_end());
+    }
+    if out.len() > budget_bytes {
+        truncate_utf8_fence_safe(&out, budget_bytes)
+    } else {
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retrieval over saved output (--lines / --find / --section)
+// ---------------------------------------------------------------------------
+
+pub fn extract_lines(text: &str, start: usize, end: usize) -> String {
+    if start == 0 || end < start {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        if n >= start && n <= end {
+            out.push_str(&format!("L{n}: {line}\n"));
+        }
+        if n > end {
+            break;
+        }
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+pub fn extract_find(text: &str, pattern: &str, max_matches: usize) -> String {
+    let mut hits: Vec<String> = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        if line.contains(pattern) {
+            hits.push(format!("L{}: {}", i + 1, line));
+            if hits.len() >= max_matches {
+                break;
+            }
+        }
+    }
+    if hits.is_empty() {
+        format!("no matches for '{pattern}'")
+    } else {
+        hits.join("\n")
+    }
+}
+
+pub fn extract_section(text: &str, name: &str, budget_bytes: usize) -> String {
+    let sections = parse_sections(text);
+    let needle = name.to_ascii_lowercase();
+    if let Some(s) = sections
+        .iter()
+        .find(|s| s.heading.to_ascii_lowercase().contains(&needle))
+    {
+        let body = extract_lines(text, s.start_line, s.end_line);
+        return truncate_utf8_fence_safe(&body, budget_bytes.max(300));
+    }
+    format!("no section matching '{name}'")
+}
+
+/// Format a command result: if it fits the budget, return it (ANSI-stripped);
+/// otherwise save the full text as a spill file and return the structural
+/// map plus retrieval instructions. Returns (rendered, raw_bytes, spilled_id).
+pub fn format_output(
+    raw: &str,
+    budget_bytes: usize,
+    compact: bool,
+) -> (String, usize, Option<String>) {
+    let clean = strip_ansi(raw);
+    let body = if compact { fold_compact(&clean) } else { clean };
+    let raw_bytes = body.len();
+    if budget_bytes == 0 || raw_bytes <= budget_bytes {
+        return (body, raw_bytes, None);
+    }
+    match save_spill(&body) {
+        Ok((id, path)) => {
+            // Reserve room for the footer line.
+            let footer = format!(
+                "\n[full output saved: {} — retrieve with `fastsh-linux get {id} --lines A-B | --find \"...\" | --section \"...\"`]",
+                path.display()
+            );
+            let map_budget = budget_bytes.saturating_sub(footer.len()).max(300);
+            let mut out = smart_digest(&body, map_budget);
+            out.push_str(&footer);
+            if out.len() > budget_bytes {
+                out = truncate_utf8_fence_safe(&out, budget_bytes);
+            }
+            (out, raw_bytes, Some(id))
+        }
+        Err(e) => {
+            let note = format!("failed to save full output: {e}");
+            (
+                truncate_head_tail_strict(&body, budget_bytes, &note),
+                raw_bytes,
+                None,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_csi_and_osc() {
+        assert_eq!(strip_ansi("\x1b[31mred\x1b[0m plain"), "red plain");
+        assert_eq!(
+            strip_ansi("\x1b]8;;https://example.com\x07link\x1b]8;;\x07"),
+            "link"
+        );
+        assert_eq!(strip_ansi("no escapes"), "no escapes");
+    }
+
+    #[test]
+    fn utf8_truncation_never_splits_char_or_exceeds_budget() {
+        let s = "あいうえお".repeat(100); // 3 bytes per char, 1500 bytes
+        for budget in [1usize, 2, 3, 7, 50, 101, 299] {
+            let out = truncate_head_tail_strict(&s, budget, "note");
+            assert!(out.len() <= budget, "budget {budget}: got {}", out.len());
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        }
+        let out = truncate_utf8_fence_safe(&s, 50);
+        assert!(out.len() <= 50);
+    }
+
+    #[test]
+    fn fence_safe_cut_closes_open_fence() {
+        let md = "# T\n\n```rust\nfn main() {}\nlet x = 1;\nlet y = 2;\n```\n";
+        let cut = truncate_utf8_fence_safe(md, 30);
+        assert!(cut.len() <= 30);
+        assert_eq!(cut.matches("```").count() % 2, 0, "unbalanced: {cut}");
+    }
+
+    #[test]
+    fn digest_of_long_log_is_within_budget_and_has_map() {
+        let mut log = String::new();
+        for i in 0..2000 {
+            log.push_str(&format!(
+                "2026-01-01T00:00:{:02} INFO worker tick {i}\n",
+                i % 60
+            ));
+        }
+        log.push_str("2026-01-01T01:00:00 ERROR disk full\n");
+        let out = smart_digest(&log, 8_800);
+        assert!(out.len() <= 8_800, "digest {} bytes", out.len());
+        assert!(out.contains("--- map ("), "no map header: {out}");
+        assert!(out.contains("L"), "no L-ranges");
+        assert!(log.len() > out.len() * 4, "expected big compression");
+    }
+
+    #[test]
+    fn digest_empty_and_small_passthrough() {
+        assert_eq!(smart_digest("", 8_800), "");
+        assert_eq!(smart_digest("hi\n", 8_800), "hi\n");
+        assert_eq!(smart_digest("hi", 0), "hi");
+    }
+
+    #[test]
+    fn extract_lines_find_section() {
+        let doc = "# Alpha\none\ntwo\n# Beta\nthree error here\nfour\n";
+        assert!(extract_lines(doc, 2, 3).contains("L2: one"));
+        assert!(extract_find(doc, "error", 10).contains("L5:"));
+        assert!(extract_section(doc, "Beta", 8_800).contains("three error here"));
+        assert!(extract_section(doc, "Gamma", 8_800).contains("no section"));
+    }
+
+    #[test]
+    fn fold_compact_folds_repeats_but_keeps_errors() {
+        let mut s = String::new();
+        for _ in 0..10 {
+            s.push_str("Compiling foo v1.0\n");
+        }
+        s.push_str("error: boom\n");
+        let out = fold_compact(&s);
+        assert!(out.contains("error: boom"));
+        assert!(out.len() < s.len());
+    }
+
+    #[test]
+    fn format_output_spills_when_over_budget() {
+        // Use a private cache dir for the test.
+        std::env::set_var(
+            "XDG_CACHE_HOME",
+            std::env::temp_dir().join("fastsh-linux-test-cache"),
+        );
+        let big = "x line of text here\n".repeat(2000);
+        let (out, raw, id) = format_output(&big, 8_800, false);
+        assert_eq!(raw, big.len());
+        assert!(out.len() <= 8_800);
+        let id = id.expect("should spill");
+        let loaded = load_spill(&id).unwrap();
+        assert_eq!(loaded, big);
+    }
+}

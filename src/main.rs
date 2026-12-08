@@ -1,0 +1,518 @@
+// CLI + MCP (stdio JSON-RPC) entry point.
+// The MCP tool surface — exactly three tools: `run`, `run_batch`, `session`,
+// with no anyOf/oneOf in any schema — is a code port of the interface defined
+// by upstream fastsh src/main.rs at commit
+// 57e79e390f929c9c7e908726b9a6d6493b14c919 (MIT, Copyright (c) 2026 fastsh
+// contributors; see LICENSE-MIT-upstream and PORTING.md). The transport is an
+// independent implementation written directly on serde/serde_json instead of
+// the rmcp crate (rationale recorded in PORTING.md).
+
+mod digest;
+mod runner;
+mod session;
+
+use digest::{DEFAULT_BATCH_MAX_OUTPUT_BYTES, DEFAULT_RUN_MAX_OUTPUT_BYTES};
+use runner::{run_command, RunnerOpts};
+use serde_json::{json, Value};
+use session::SessionManager;
+use std::io::{BufRead, Write};
+use std::sync::Arc;
+
+fn combined_output(out: &runner::RunOutput) -> String {
+    let mut s = String::new();
+    s.push_str(&out.stdout);
+    if !out.stderr.is_empty() {
+        if !s.is_empty() && !s.ends_with('\n') {
+            s.push('\n');
+        }
+        s.push_str("[stderr]\n");
+        s.push_str(&out.stderr);
+    }
+    s
+}
+
+fn footer(out: &runner::RunOutput) -> String {
+    let mut f = format!("[{}ms · exit {}]", out.elapsed_ms, out.exit_code);
+    if out.timed_out {
+        f.push_str(" [timed out — process group killed]");
+    } else if out.orphan_pipe_cut {
+        f.push_str(" [orphan pipe cut after grace period]");
+    }
+    f
+}
+
+fn do_run(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    budget: usize,
+    compact: bool,
+) -> (String, i32) {
+    let opts = RunnerOpts {
+        timeout_ms,
+        cwd: cwd.map(|s| s.to_string()),
+        ..Default::default()
+    };
+    match run_command(cmd, &opts) {
+        Ok(out) => {
+            let raw = combined_output(&out);
+            let (mut rendered, _, _) = digest::format_output(&raw, budget, compact);
+            if !rendered.is_empty() && !rendered.ends_with('\n') {
+                rendered.push('\n');
+            }
+            rendered.push_str(&footer(&out));
+            (rendered, out.exit_code)
+        }
+        Err(e) => (format!("run failed: {e}\n[error]"), 1),
+    }
+}
+
+fn do_batch(
+    cmds: &[String],
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    budget: usize,
+    compact: bool,
+) -> (String, bool) {
+    // Simple parallel execution via threads (Phase 0.1). Upstream's DAG
+    // scheduling (jobs with after/after_any and $OUT_/<id> substitution)
+    // is Phase 0.2 — see PORTING.md.
+    let mut handles = Vec::new();
+    for cmd in cmds {
+        let cmd = cmd.to_string();
+        let cwd = cwd.map(|s| s.to_string());
+        handles.push(std::thread::spawn(move || {
+            // Per-job output is not capped here; the total budget is
+            // applied once to the combined result below.
+            do_run(&cmd, cwd.as_deref(), timeout_ms, usize::MAX / 4, compact)
+        }));
+    }
+    // Budget is applied to the combined result below, not per job.
+    let mut combined = String::new();
+    let mut any_fail = false;
+    for (i, h) in handles.into_iter().enumerate() {
+        match h.join() {
+            Ok((text, code)) => {
+                if code != 0 {
+                    any_fail = true;
+                }
+                combined.push_str(&format!("=== job {} ===\n{}\n", i + 1, text));
+            }
+            Err(_) => {
+                any_fail = true;
+                combined.push_str(&format!("=== job {} ===\n[thread panicked]\n", i + 1));
+            }
+        }
+    }
+    let (rendered, _, _) = digest::format_output(combined.trim_end(), budget, false);
+    (rendered, any_fail)
+}
+
+fn do_session(
+    sessions: &SessionManager,
+    action: &str,
+    id: Option<&str>,
+    cmd: Option<&str>,
+    cwd: Option<&str>,
+    input: Option<&str>,
+    wait_ms: Option<u64>,
+) -> Result<String, String> {
+    match action {
+        "start" => {
+            let cmd = cmd.ok_or("session start requires `cmd`")?;
+            sessions.start(cmd, cwd)
+        }
+        "read" => {
+            let id = id.ok_or("session read requires `id`")?;
+            sessions.read(id, wait_ms)
+        }
+        "write" => {
+            let id = id.ok_or("session write requires `id`")?;
+            let input = input.ok_or("session write requires `input`")?;
+            let ack = sessions.write(id, input)?;
+            let rest = sessions.read(id, wait_ms)?;
+            Ok(format!("{ack}{rest}"))
+        }
+        "kill" => {
+            let id = id.ok_or("session kill requires `id`")?;
+            sessions.kill(id)
+        }
+        other => Err(format!(
+            "unknown session action '{other}' (expected start, read, write, or kill)"
+        )),
+    }
+}
+
+fn doctor() -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("fastsh-linux {}", env!("CARGO_PKG_VERSION")));
+    // Shell spawn cost: 20 trivial runs, report median-ish (mean) elapsed.
+    let mut total = 0u64;
+    let n = 20;
+    for _ in 0..n {
+        if let Ok(out) = run_command("true", &RunnerOpts::default()) {
+            total += out.elapsed_ms;
+        }
+    }
+    lines.push(format!(
+        "shell spawn: avg {}ms over {n} runs of `true` (includes process-group setup)",
+        total / n.max(1)
+    ));
+    // Digest self-measurement on synthetic-but-representative log text.
+    let mut sample = String::new();
+    for i in 0..3000 {
+        sample.push_str(&format!(
+            "2026-01-01T00:00:00 INFO tick {i} all systems nominal\n"
+        ));
+    }
+    sample.push_str("2026-01-01T01:00:00 ERROR sample failure line\n");
+    let (rendered, raw, spill) =
+        digest::format_output(&sample, DEFAULT_BATCH_MAX_OUTPUT_BYTES, false);
+    let pct = if raw > 0 {
+        100.0 * (1.0 - rendered.len() as f64 / raw as f64)
+    } else {
+        0.0
+    };
+    lines.push(format!(
+        "digest self-test: {raw}B -> {}B ({pct:.1}% smaller), spill: {}",
+        rendered.len(),
+        if spill.is_some() { "yes" } else { "no" }
+    ));
+    lines.push(format!("cache dir: {}", digest::cache_dir().display()));
+    lines.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// MCP server (stdio JSON-RPC, hand-written on serde_json)
+// ---------------------------------------------------------------------------
+
+fn tool_schemas() -> Value {
+    json!([
+        {
+            "name": "run",
+            "description": "Run a single POSIX shell command on Linux via /bin/sh, with orphan-pipe protection and smart output distillation (large output is returned as a line-numbered structural map plus a spill-file reference).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cmd": {"type": "string", "description": "Shell command string"},
+                    "cwd": {"type": "string", "description": "Optional working directory"},
+                    "timeout_ms": {"type": "integer", "description": "Optional timeout in milliseconds (0 disables; default 60000)"},
+                    "compact": {"type": "boolean", "description": "Fold repetitive build/test chatter (default false)"},
+                    "max_output_bytes": {"type": "integer", "description": "Max response bytes before distillation/spill (default 16384; 0 disables)"}
+                },
+                "required": ["cmd"]
+            }
+        },
+        {
+            "name": "run_batch",
+            "description": "Run multiple independent commands in parallel and return all results together under one total byte budget (default 8800). DAG dependencies are not supported in this version.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "cmds": {"type": "array", "items": {"type": "string"}, "description": "Command strings sharing the top-level cwd"},
+                    "cwd": {"type": "string", "description": "Optional working directory for all commands"},
+                    "timeout_ms": {"type": "integer", "description": "Optional per-command timeout in milliseconds"},
+                    "max_output_bytes": {"type": "integer", "description": "Total batch response byte cap (default 8800; 0 disables)"},
+                    "compact": {"type": "boolean", "description": "Fold repetitive chatter (default false)"}
+                },
+                "required": ["cmds"]
+            }
+        },
+        {
+            "name": "session",
+            "description": "Manage long-running background processes or REPL sessions (start, read, write, kill).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "description": "One of: start, read, write, kill"},
+                    "id": {"type": "string", "description": "Session ID returned by start (required for read, write, kill)"},
+                    "cmd": {"type": "string", "description": "Command to launch (required for start)"},
+                    "cwd": {"type": "string", "description": "Optional working directory for start"},
+                    "input": {"type": "string", "description": "Text to send to stdin (required for write)"},
+                    "wait_ms": {"type": "integer", "description": "Optional wait for output on read/write (max 10000)"}
+                },
+                "required": ["action"]
+            }
+        }
+    ])
+}
+
+fn call_tool(sessions: &SessionManager, name: &str, args: &Value) -> (String, bool) {
+    let get_str = |k: &str| args.get(k).and_then(|v| v.as_str());
+    let get_u64 = |k: &str| args.get(k).and_then(|v| v.as_u64());
+    let get_bool = |k: &str| args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let get_usize = |k: &str| args.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+    match name {
+        "run" => {
+            let Some(cmd) = get_str("cmd") else {
+                return ("run requires `cmd`".to_string(), true);
+            };
+            let budget = get_usize("max_output_bytes").unwrap_or(DEFAULT_RUN_MAX_OUTPUT_BYTES);
+            let (text, code) = do_run(
+                cmd,
+                get_str("cwd"),
+                get_u64("timeout_ms"),
+                budget,
+                get_bool("compact"),
+            );
+            (text, code != 0)
+        }
+        "run_batch" => {
+            let cmds: Vec<String> = args
+                .get("cmds")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if cmds.is_empty() {
+                return ("provide `cmds` (must not be empty)".to_string(), true);
+            }
+            let budget = get_usize("max_output_bytes").unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+            do_batch(
+                &cmds,
+                get_str("cwd"),
+                get_u64("timeout_ms"),
+                budget,
+                get_bool("compact"),
+            )
+        }
+        "session" => {
+            let Some(action) = get_str("action") else {
+                return ("session requires `action`".to_string(), true);
+            };
+            match do_session(
+                sessions,
+                action,
+                get_str("id"),
+                get_str("cmd"),
+                get_str("cwd"),
+                get_str("input"),
+                get_u64("wait_ms"),
+            ) {
+                Ok(t) => (t, false),
+                Err(e) => (e, true),
+            }
+        }
+        other => (format!("unknown tool '{other}'"), true),
+    }
+}
+
+fn run_mcp() {
+    let sessions = Arc::new(SessionManager::new());
+    let stdin = std::io::stdin();
+    let mut reader = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break, // EOF
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let is_notification = req.get("id").is_none();
+        let response: Option<Value> = match method {
+            "initialize" => {
+                let proto = req
+                    .pointer("/params/protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("2024-11-05")
+                    .to_string();
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "fastsh-linux", "version": env!("CARGO_PKG_VERSION")},
+                        "instructions": "Linux port of fastsh. Prefer run_batch for independent commands. Large output is distilled to a line-numbered map; retrieve exact lines from the spill file with the CLI `get` subcommand."
+                    }
+                }))
+            }
+            "ping" => Some(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
+            "tools/list" => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"tools": tool_schemas()}
+            })),
+            "tools/call" => {
+                let name = req
+                    .pointer("/params/name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let args = req
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let (text, is_error) = call_tool(&sessions, name, &args);
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": is_error
+                    }
+                }))
+            }
+            _ if is_notification => None,
+            _ => Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": format!("method not found: {method}")}
+            })),
+        };
+        if let Some(resp) = response {
+            let mut out = stdout.lock();
+            let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap_or_default());
+            let _ = out.flush();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+fn usage() -> &'static str {
+    "fastsh-linux — Linux port of fastsh (MCP command runner with smart output distillation)\n\nUSAGE:\n  fastsh-linux                Start the MCP stdio server (same as `mcp`)\n  fastsh-linux mcp            Start the MCP stdio server\n  fastsh-linux run <cmd> [--cwd DIR] [--timeout-ms N] [--max-output-bytes N] [--compact]\n  fastsh-linux run_batch <cmd> [<cmd> ...] [--cwd DIR] [--timeout-ms N] [--max-output-bytes N]\n  fastsh-linux get <id|path> [--lines A-B | --find PAT | --section NAME]\n  fastsh-linux doctor         Quick self-measurement (shell spawn + digest)\n  fastsh-linux --version\n"
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == name)
+        .map(|w| w[1].clone())
+        .or_else(|| {
+            args.iter()
+                .find_map(|a| a.strip_prefix(&format!("{name}=")).map(|s| s.to_string()))
+        })
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.is_empty() {
+        run_mcp();
+        return;
+    }
+    match argv[0].as_str() {
+        "--version" | "-V" | "version" => {
+            println!("fastsh-linux {}", env!("CARGO_PKG_VERSION"));
+        }
+        "--help" | "-h" | "help" => print!("{}", usage()),
+        "mcp" => run_mcp(),
+        "doctor" => println!("{}", doctor()),
+        "run" => {
+            let Some(cmd) = argv.get(1) else {
+                eprintln!("run requires a command string\n{}", usage());
+                std::process::exit(2);
+            };
+            let budget = flag_value(&argv, "--max-output-bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_RUN_MAX_OUTPUT_BYTES);
+            let (text, code) = do_run(
+                cmd,
+                flag_value(&argv, "--cwd").as_deref(),
+                flag_value(&argv, "--timeout-ms").and_then(|v| v.parse().ok()),
+                budget,
+                argv.iter().any(|a| a == "--compact"),
+            );
+            println!("{text}");
+            std::process::exit(code);
+        }
+        "run_batch" => {
+            // Commands are the positional args before the first --flag.
+            let cmds: Vec<String> = argv[1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .cloned()
+                .collect();
+            if cmds.is_empty() {
+                eprintln!("run_batch requires at least one command\n{}", usage());
+                std::process::exit(2);
+            }
+            let budget = flag_value(&argv, "--max-output-bytes")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+            let (text, any_fail) = do_batch(
+                &cmds,
+                flag_value(&argv, "--cwd").as_deref(),
+                flag_value(&argv, "--timeout-ms").and_then(|v| v.parse().ok()),
+                budget,
+                argv.iter().any(|a| a == "--compact"),
+            );
+            println!("{text}");
+            std::process::exit(if any_fail { 1 } else { 0 });
+        }
+        "get" => {
+            let Some(id) = argv.get(1) else {
+                eprintln!("get requires a spill id or path\n{}", usage());
+                std::process::exit(2);
+            };
+            let text = match digest::load_spill(id) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("cannot load '{id}': {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Some(range) = flag_value(&argv, "--lines") {
+                let mut it = range.split('-');
+                let a: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+                let b: usize = it.next().and_then(|v| v.parse().ok()).unwrap_or(a);
+                println!("{}", digest::extract_lines(&text, a, b));
+            } else if let Some(pat) = flag_value(&argv, "--find") {
+                println!("{}", digest::extract_find(&text, &pat, 200));
+            } else if let Some(name) = flag_value(&argv, "--section") {
+                println!(
+                    "{}",
+                    digest::extract_section(&text, &name, DEFAULT_RUN_MAX_OUTPUT_BYTES)
+                );
+            } else {
+                println!(
+                    "{}",
+                    digest::smart_digest(&text, DEFAULT_RUN_MAX_OUTPUT_BYTES)
+                );
+            }
+        }
+        other => {
+            eprintln!("unknown subcommand '{other}'\n{}", usage());
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_schemas_have_exactly_three_tools_and_no_anyof_oneof() {
+        let schemas = tool_schemas();
+        let arr = schemas.as_array().unwrap();
+        assert_eq!(arr.len(), 3);
+        let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["run", "run_batch", "session"]);
+        let text = serde_json::to_string(&schemas).unwrap();
+        assert!(!text.contains("anyOf"), "schema must not contain anyOf");
+        assert!(!text.contains("oneOf"), "schema must not contain oneOf");
+    }
+
+    #[test]
+    fn mcp_run_tool_echo() {
+        let m = SessionManager::new();
+        let (text, is_err) = call_tool(&m, "run", &json!({"cmd": "echo mcp-ok"}));
+        assert!(!is_err, "{text}");
+        assert!(text.contains("mcp-ok"), "{text}");
+    }
+}

@@ -1,0 +1,38 @@
+fastsh-linux
+============
+
+This project is licensed under the Apache License, Version 2.0
+(see the LICENSE file), with the exception of the portions derived from
+upstream fastsh as described below.
+
+Portions derived from fastsh
+----------------------------
+
+This product includes software derived from fastsh
+(https://github.com/QwinkleTee/fastsh), a fast native Windows command
+runner, smart web distiller, and MCP server.
+
+    MIT License
+    Copyright (c) 2026 fastsh contributors
+
+The upstream code is used under the MIT License; the full upstream license
+text is included in this distribution as LICENSE-MIT-upstream.
+The upstream snapshot used is commit
+57e79e390f929c9c7e908726b9a6d6493b14c919 (fastsh v1.1.0), verified on
+2026-12-08 (see PORTING.md for the license-verification record).
+
+Upstream modules from which code was ported or adapted:
+
+  - src/digest.rs  (structural map / smart_digest, fence-safe truncation)
+  - src/output.rs  (strip_ansi, UTF-8 boundary truncation, fold_compact,
+                    byte budgets and spill-file concept)
+  - src/main.rs    (the three-tool MCP surface: run / run_batch / session,
+                    and their argument shapes)
+  - src/session.rs (session tool semantics: start / read / write / kill)
+
+Concepts acknowledged (independently re-implemented for Linux, no upstream
+code copied): the orphan-pipe close of src/runner_win.rs (implemented here
+with Unix process groups), and the doctor self-check of src/session.rs.
+
+Per-file provenance, including which files are code ports and which are
+original implementations, is recorded in PORTING.md.

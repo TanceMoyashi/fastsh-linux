@@ -5,11 +5,19 @@
 // mechanism is Unix-specific: a new session / process group per command,
 // and a SIGKILL to the whole process group once the grace period expires.
 // See PORTING.md.
+//
+// Safety notes (fact-check round 1):
+// - The leader's exit is observed with waitid(..., WNOWAIT), so the leader
+//   stays a zombie — and its PID/PGID cannot be reused — until after the
+//   final process-group signal has been sent. Only then is it reaped.
+// - Pipe readers stream into shared buffers incrementally, so bytes already
+//   read are retained even when the orphan-pipe cut fires.
 
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default per-command timeout. Upstream leaves timeout unset for `run`
@@ -22,11 +30,16 @@ pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 /// upstream default of 150 ms.
 pub const DEFAULT_ORPHAN_GRACE_MS: u64 = 150;
 
+/// Exit code reported for a timed-out command (mirrors GNU timeout).
+pub const TIMEOUT_EXIT_CODE: i32 = 124;
+
 #[derive(Debug, Clone)]
 pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
-    /// Process exit code; -1 when killed / timed out / unknown.
+    /// Process exit code; -1 when killed / unknown. For a timed-out command
+    /// this is the leader's actual code; callers should use
+    /// `effective_exit_code()`.
     pub exit_code: i32,
     pub elapsed_ms: u64,
     pub timed_out: bool,
@@ -35,64 +48,78 @@ pub struct RunOutput {
     pub orphan_pipe_cut: bool,
 }
 
+impl RunOutput {
+    pub fn effective_exit_code(&self) -> i32 {
+        if self.timed_out {
+            TIMEOUT_EXIT_CODE
+        } else {
+            self.exit_code
+        }
+    }
+}
+
 fn kill_process_group(pid: u32, sig: i32) {
     // Negative pid targets the whole process group. The child was made a
-    // group leader via setsid in pre_exec, so pgid == pid.
+    // group leader via setsid in pre_exec, so pgid == pid. The leader is
+    // kept unreaped (zombie) until after the last group signal, so this
+    // PGID cannot have been reused by an unrelated group.
     unsafe {
         libc::kill(-(pid as i32), sig);
     }
 }
 
-fn spawn_reader<R: Read + Send + 'static>(mut src: R) -> Receiver<Vec<u8>> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
+/// Observe (without reaping) whether `pid` has exited, via
+/// waitid(WEXITED | WNOHANG | WNOWAIT). Returns Some(exit_code) if exited.
+pub(crate) fn peek_exit(pid: u32) -> Option<i32> {
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let r = libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        );
+        if r != 0 {
+            return None;
+        }
+        if info.si_pid == 0 {
+            return None; // WNOHANG: no state change
+        }
+        // si_status is the exit status for CLD_EXITED, or the signal
+        // number for CLD_KILLED / CLD_DUMPED.
+        if info.si_code == libc::CLD_EXITED {
+            Some(info.si_status)
+        } else {
+            Some(-1)
+        }
+    }
+}
+
+#[derive(Default)]
+struct PipeSink {
+    buf: Mutex<Vec<u8>>,
+    done: AtomicBool,
+}
+
+fn spawn_reader_into<R: Read + Send + 'static>(mut src: R, sink: Arc<PipeSink>) {
+    let builder = std::thread::Builder::new();
+    let spawned = builder.spawn(move || {
         let mut chunk = [0u8; 8192];
         loop {
             match src.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => sink.buf.lock().unwrap().extend_from_slice(&chunk[..n]),
                 Err(_) => break,
             }
         }
-        let _ = tx.send(buf);
+        sink.done.store(true, Ordering::SeqCst);
     });
-    rx
-}
-
-/// Wait for both reader channels; returns (stdout, stderr, cut).
-/// If `grace` elapses first, returns whatever arrived with cut=true.
-fn collect(
-    out_rx: Receiver<Vec<u8>>,
-    err_rx: Receiver<Vec<u8>>,
-    grace: Duration,
-) -> (Vec<u8>, Vec<u8>, bool) {
-    let deadline = Instant::now() + grace;
-    let mut out: Option<Vec<u8>> = None;
-    let mut err: Option<Vec<u8>> = None;
-    while out.is_none() || err.is_none() {
-        let now = Instant::now();
-        if now >= deadline {
-            return (out.unwrap_or_default(), err.unwrap_or_default(), true);
-        }
-        let wait = deadline - now;
-        // Poll the outstanding channel with the remaining time budget.
-        if out.is_none() {
-            match out_rx.recv_timeout(wait.min(Duration::from_millis(10))) {
-                Ok(v) => out = Some(v),
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => out = Some(Vec::new()),
-            }
-        }
-        if err.is_none() {
-            match err_rx.recv_timeout(Duration::from_millis(1)) {
-                Ok(v) => err = Some(v),
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => err = Some(Vec::new()),
-            }
-        }
+    if spawned.is_err() {
+        // Thread creation failed: mark done so callers do not wait forever.
+        // (Bytes from this stream will be missing; this only happens under
+        // OS resource exhaustion.)
+        sink.done.store(true, Ordering::SeqCst);
     }
-    (out.unwrap_or_default(), err.unwrap_or_default(), false)
 }
 
 pub struct RunnerOpts {
@@ -135,46 +162,76 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
     }
     let mut child: Child = command.spawn()?;
     let pid = child.id();
-    let out_rx = spawn_reader(child.stdout.take().expect("piped stdout"));
-    let err_rx = spawn_reader(child.stderr.take().expect("piped stderr"));
+    let out_sink = Arc::new(PipeSink::default());
+    let err_sink = Arc::new(PipeSink::default());
+    spawn_reader_into(child.stdout.take().expect("piped stdout"), out_sink.clone());
+    spawn_reader_into(child.stderr.take().expect("piped stderr"), err_sink.clone());
 
-    // Wait for exit, enforcing the timeout.
+    // Wait for exit WITHOUT reaping (WNOWAIT), enforcing the timeout.
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait()? {
-            Some(s) => break Some(s),
-            None => {
-                if timeout_ms > 0 && t0.elapsed() >= Duration::from_millis(timeout_ms) {
-                    timed_out = true;
-                    kill_process_group(pid, libc::SIGTERM);
-                    std::thread::sleep(Duration::from_millis(50));
-                    kill_process_group(pid, libc::SIGKILL);
-                    break child.wait().ok();
+    let exit_code = loop {
+        if let Some(code) = peek_exit(pid) {
+            break code;
+        }
+        if timeout_ms > 0 && t0.elapsed() >= Duration::from_millis(timeout_ms) {
+            timed_out = true;
+            kill_process_group(pid, libc::SIGTERM);
+            // Brief TERM grace, still without reaping.
+            let term_deadline = Instant::now() + Duration::from_millis(50);
+            let mut code = None;
+            while Instant::now() < term_deadline {
+                if let Some(c) = peek_exit(pid) {
+                    code = Some(c);
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
+            if code.is_none() {
+                kill_process_group(pid, libc::SIGKILL);
+                // SIGKILL guarantees exit; wait (bounded by the kernel) for
+                // the state change, still WNOWAIT.
+                let kill_deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < kill_deadline {
+                    if let Some(c) = peek_exit(pid) {
+                        code = Some(c);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+            break code.unwrap_or(-1);
         }
+        std::thread::sleep(Duration::from_millis(2));
     };
-    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
 
-    // The main process has exited. Readers finish at EOF — unless a
-    // grandchild inherited a pipe. Give it the grace period, then kill
-    // the whole process group and keep whatever was collected.
-    let (out_b, err_b, mut cut) =
-        collect(out_rx, err_rx, Duration::from_millis(opts.orphan_grace_ms));
-    if cut {
+    // The leader has exited but is still a zombie, so its PGID is reserved.
+    // Readers finish at EOF — unless a grandchild inherited a pipe. Give
+    // them the grace period; bytes already read stay in the sinks either way.
+    let deadline = Instant::now() + Duration::from_millis(opts.orphan_grace_ms);
+    let mut cut = false;
+    while !(out_sink.done.load(Ordering::SeqCst) && err_sink.done.load(Ordering::SeqCst)) {
+        if Instant::now() >= deadline {
+            cut = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    if cut && !timed_out {
+        // Final group signal, sent while the leader is still unreaped.
         kill_process_group(pid, libc::SIGKILL);
     }
-    if timed_out {
-        cut = false; // already reported via timed_out
-    }
+    // Now it is safe to reap the leader.
+    let _ = child.wait();
+
+    let stdout = String::from_utf8_lossy(&out_sink.buf.lock().unwrap()).into_owned();
+    let stderr = String::from_utf8_lossy(&err_sink.buf.lock().unwrap()).into_owned();
     Ok(RunOutput {
-        stdout: String::from_utf8_lossy(&out_b).into_owned(),
-        stderr: String::from_utf8_lossy(&err_b).into_owned(),
+        stdout,
+        stderr,
         exit_code,
         elapsed_ms: t0.elapsed().as_millis() as u64,
         timed_out,
-        orphan_pipe_cut: cut,
+        orphan_pipe_cut: cut && !timed_out,
     })
 }
 
@@ -194,6 +251,7 @@ mod tests {
         let out = run_command("echo hello; exit 3", &opts()).unwrap();
         assert_eq!(out.stdout, "hello\n");
         assert_eq!(out.exit_code, 3);
+        assert_eq!(out.effective_exit_code(), 3);
         assert!(!out.timed_out);
         assert!(!out.orphan_pipe_cut);
     }
@@ -206,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_kills_long_command() {
+    fn timeout_kills_long_command_and_reports_124() {
         let o = RunnerOpts {
             timeout_ms: Some(200),
             ..Default::default()
@@ -214,6 +272,7 @@ mod tests {
         let t0 = Instant::now();
         let out = run_command("sleep 30", &o).unwrap();
         assert!(out.timed_out);
+        assert_eq!(out.effective_exit_code(), TIMEOUT_EXIT_CODE);
         assert!(
             t0.elapsed() < Duration::from_secs(5),
             "took {:?}",
@@ -222,25 +281,25 @@ mod tests {
     }
 
     #[test]
-    fn orphan_pipe_is_cut_after_grace() {
-        // Main shell exits immediately, but the backgrounded sleep inherits
-        // stdout and would keep the pipe open for 30 s without the cut.
+    fn timeout_even_if_shell_traps_term_and_exits_zero() {
+        let o = RunnerOpts {
+            timeout_ms: Some(200),
+            ..Default::default()
+        };
+        let out = run_command("trap 'exit 0' TERM; sleep 30", &o).unwrap();
+        assert!(out.timed_out, "{out:?}");
+        assert_eq!(out.effective_exit_code(), TIMEOUT_EXIT_CODE);
+    }
+
+    #[test]
+    fn orphan_pipe_is_cut_after_grace_and_bytes_are_kept() {
         let t0 = Instant::now();
-        let out = run_command("echo hi; sleep 30 >&2 &", &opts()).unwrap();
-        // note: >&2 sends sleep's (empty) output to stderr; use stdout case too
-        assert_eq!(out.stdout, "hi\n");
-        assert!(
-            t0.elapsed() < Duration::from_secs(5),
-            "took {:?}",
-            t0.elapsed()
+        let out = run_command("echo hi2; sleep 30 &", &opts()).unwrap();
+        assert_eq!(
+            out.stdout, "hi2\n",
+            "bytes read before the cut must be kept: {out:?}"
         );
-        let t0 = Instant::now();
-        let out2 = run_command("echo hi2; sleep 30 &", &opts()).unwrap();
-        assert_eq!(out2.stdout, "hi2\n");
-        assert!(
-            out2.orphan_pipe_cut,
-            "expected orphan pipe cut, got {out2:?}"
-        );
+        assert!(out.orphan_pipe_cut, "expected orphan pipe cut, got {out:?}");
         assert!(
             t0.elapsed() < Duration::from_secs(5),
             "took {:?}",

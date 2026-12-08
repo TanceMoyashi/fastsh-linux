@@ -41,13 +41,10 @@ fn footer(out: &runner::RunOutput) -> String {
     f
 }
 
-fn do_run(
-    cmd: &str,
-    cwd: Option<&str>,
-    timeout_ms: Option<u64>,
-    budget: usize,
-    compact: bool,
-) -> (String, i32) {
+/// Run once and return (raw combined text, effective exit code, footer).
+/// Presentation (digest / budget) is applied by callers so that batch mode
+/// can spill the *complete* combined transcript (fact-check round 1, #8).
+fn run_raw(cmd: &str, cwd: Option<&str>, timeout_ms: Option<u64>) -> (String, i32, String) {
     let opts = RunnerOpts {
         timeout_ms,
         cwd: cwd.map(|s| s.to_string()),
@@ -56,15 +53,33 @@ fn do_run(
     match run_command(cmd, &opts) {
         Ok(out) => {
             let raw = combined_output(&out);
-            let (mut rendered, _, _) = digest::format_output(&raw, budget, compact);
-            if !rendered.is_empty() && !rendered.ends_with('\n') {
-                rendered.push('\n');
-            }
-            rendered.push_str(&footer(&out));
-            (rendered, out.exit_code)
+            let foot = footer(&out);
+            (raw, out.effective_exit_code(), foot)
         }
-        Err(e) => (format!("run failed: {e}\n[error]"), 1),
+        Err(e) => (format!("run failed: {e}"), 1, "[error]".to_string()),
     }
+}
+
+fn do_run(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    budget: usize,
+    compact: bool,
+) -> (String, i32) {
+    let (raw, code, foot) = run_raw(cmd, cwd, timeout_ms);
+    // Reserve room for the status footer inside the byte budget (#9).
+    let body_budget = if budget == 0 {
+        0
+    } else {
+        budget.saturating_sub(foot.len() + 1)
+    };
+    let (mut rendered, _, _) = digest::format_output(&raw, body_budget, compact);
+    if !rendered.is_empty() && !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    rendered.push_str(&foot);
+    (rendered, code)
 }
 
 fn do_batch(
@@ -74,37 +89,40 @@ fn do_batch(
     budget: usize,
     compact: bool,
 ) -> (String, bool) {
-    // Simple parallel execution via threads (Phase 0.1). Upstream's DAG
-    // scheduling (jobs with after/after_any and $OUT_/<id> substitution)
-    // is Phase 0.2 — see PORTING.md.
-    let mut handles = Vec::new();
-    for cmd in cmds {
-        let cmd = cmd.to_string();
-        let cwd = cwd.map(|s| s.to_string());
-        handles.push(std::thread::spawn(move || {
-            // Per-job output is not capped here; the total budget is
-            // applied once to the combined result below.
-            do_run(&cmd, cwd.as_deref(), timeout_ms, usize::MAX / 4, compact)
-        }));
-    }
-    // Budget is applied to the combined result below, not per job.
+    // Simple parallel execution in bounded waves (Phase 0.1; upstream's DAG
+    // scheduling is Phase 0.2 — see PORTING.md). Concurrency is capped so a
+    // huge batch cannot exhaust thread resources (#11).
+    const MAX_PARALLEL: usize = 16;
     let mut combined = String::new();
     let mut any_fail = false;
-    for (i, h) in handles.into_iter().enumerate() {
-        match h.join() {
-            Ok((text, code)) => {
-                if code != 0 {
-                    any_fail = true;
+    let mut idx = 0usize;
+    for wave in cmds.chunks(MAX_PARALLEL) {
+        let mut handles = Vec::new();
+        for cmd in wave {
+            let cmd = cmd.clone();
+            let cwd = cwd.map(|s| s.to_string());
+            handles.push(std::thread::spawn(move || {
+                run_raw(&cmd, cwd.as_deref(), timeout_ms)
+            }));
+        }
+        for h in handles {
+            idx += 1;
+            match h.join() {
+                Ok((raw, code, foot)) => {
+                    if code != 0 {
+                        any_fail = true;
+                    }
+                    let body = raw.trim_end_matches('\n');
+                    combined.push_str(&format!("=== job {idx} ===\n{body}\n{foot}\n"));
                 }
-                combined.push_str(&format!("=== job {} ===\n{}\n", i + 1, text));
-            }
-            Err(_) => {
-                any_fail = true;
-                combined.push_str(&format!("=== job {} ===\n[thread panicked]\n", i + 1));
+                Err(_) => {
+                    any_fail = true;
+                    combined.push_str(&format!("=== job {idx} ===\n[thread panicked]\n"));
+                }
             }
         }
     }
-    let (rendered, _, _) = digest::format_output(combined.trim_end(), budget, false);
+    let (rendered, _, _) = digest::format_output(combined.trim_end(), budget, compact);
     (rendered, any_fail)
 }
 
@@ -237,66 +255,98 @@ fn tool_schemas() -> Value {
     ])
 }
 
-fn call_tool(sessions: &SessionManager, name: &str, args: &Value) -> (String, bool) {
-    let get_str = |k: &str| args.get(k).and_then(|v| v.as_str());
-    let get_u64 = |k: &str| args.get(k).and_then(|v| v.as_u64());
+/// On success returns (text, is_error). JSON-RPC level problems (unknown
+/// tool, schema-invalid arguments) are returned as Err((code, message))
+/// and become JSON-RPC errors, not tool results (#7).
+fn call_tool(
+    sessions: &SessionManager,
+    name: &str,
+    args: &Value,
+) -> Result<(String, bool), (i64, String)> {
+    let invalid = |msg: &str| Err((-32602, msg.to_string()));
+    if !args.is_object() {
+        return invalid("arguments must be an object");
+    }
+    let typed_str = |k: &str| -> Result<Option<&str>, (i64, String)> {
+        match args.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok(Some(s)),
+            Some(_) => Err((-32602, format!("argument `{k}` must be a string"))),
+        }
+    };
+    let typed_u64 = |k: &str| -> Result<Option<u64>, (i64, String)> {
+        match args.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Number(n)) => n.as_u64().map(Some).ok_or((
+                -32602,
+                format!("argument `{k}` must be a non-negative integer"),
+            )),
+            Some(_) => Err((-32602, format!("argument `{k}` must be an integer"))),
+        }
+    };
     let get_bool = |k: &str| args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
-    let get_usize = |k: &str| args.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
     match name {
         "run" => {
-            let Some(cmd) = get_str("cmd") else {
-                return ("run requires `cmd`".to_string(), true);
+            let Some(cmd) = typed_str("cmd")? else {
+                return invalid("run requires `cmd`");
             };
-            let budget = get_usize("max_output_bytes").unwrap_or(DEFAULT_RUN_MAX_OUTPUT_BYTES);
+            let budget = typed_u64("max_output_bytes")?
+                .map(|v| v as usize)
+                .unwrap_or(DEFAULT_RUN_MAX_OUTPUT_BYTES);
             let (text, code) = do_run(
                 cmd,
-                get_str("cwd"),
-                get_u64("timeout_ms"),
+                typed_str("cwd")?,
+                typed_u64("timeout_ms")?,
                 budget,
                 get_bool("compact"),
             );
-            (text, code != 0)
+            Ok((text, code != 0))
         }
         "run_batch" => {
-            let cmds: Vec<String> = args
-                .get("cmds")
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if cmds.is_empty() {
-                return ("provide `cmds` (must not be empty)".to_string(), true);
+            let arr = match args.get("cmds") {
+                Some(Value::Array(a)) => a,
+                _ => return invalid("run_batch requires `cmds` (array of strings)"),
+            };
+            let mut cmds: Vec<String> = Vec::new();
+            for v in arr {
+                match v.as_str() {
+                    Some(s) => cmds.push(s.to_string()),
+                    None => return invalid("`cmds` must contain only strings"),
+                }
             }
-            let budget = get_usize("max_output_bytes").unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
-            do_batch(
+            if cmds.is_empty() {
+                return invalid("provide `cmds` (must not be empty)");
+            }
+            let budget = typed_u64("max_output_bytes")?
+                .map(|v| v as usize)
+                .unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+            let (text, fail) = do_batch(
                 &cmds,
-                get_str("cwd"),
-                get_u64("timeout_ms"),
+                typed_str("cwd")?,
+                typed_u64("timeout_ms")?,
                 budget,
                 get_bool("compact"),
-            )
+            );
+            Ok((text, fail))
         }
         "session" => {
-            let Some(action) = get_str("action") else {
-                return ("session requires `action`".to_string(), true);
+            let Some(action) = typed_str("action")? else {
+                return invalid("session requires `action`");
             };
             match do_session(
                 sessions,
                 action,
-                get_str("id"),
-                get_str("cmd"),
-                get_str("cwd"),
-                get_str("input"),
-                get_u64("wait_ms"),
+                typed_str("id")?,
+                typed_str("cmd")?,
+                typed_str("cwd")?,
+                typed_str("input")?,
+                typed_u64("wait_ms")?,
             ) {
-                Ok(t) => (t, false),
-                Err(e) => (e, true),
+                Ok(t) => Ok((t, false)),
+                Err(e) => Ok((e, true)),
             }
         }
-        other => (format!("unknown tool '{other}'"), true),
+        other => Err((-32602, format!("unknown tool '{other}'"))),
     }
 }
 
@@ -305,6 +355,7 @@ fn run_mcp() {
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let stdout = std::io::stdout();
+    let supported_versions = ["2024-11-05", "2025-03-26"];
     let mut line = String::new();
     loop {
         line.clear();
@@ -317,20 +368,47 @@ fn run_mcp() {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+        // Parse errors are answered with id=null, code -32700 (#6).
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => {
+                reply(
+                    &stdout,
+                    json!({"jsonrpc": "2.0", "id": null,
+                           "error": {"code": -32700, "message": "parse error"}}),
+                );
+                continue;
+            }
+        };
+        let is_notification = req.get("id").is_none();
+        let method = req.get("method").and_then(|v| v.as_str());
+        // Notifications are never answered and never invoke tools (#5).
+        if is_notification {
+            continue;
+        }
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let Some(method) = method else {
+            reply(
+                &stdout,
+                json!({"jsonrpc": "2.0", "id": id,
+                       "error": {"code": -32600, "message": "invalid request: missing method"}}),
+            );
             continue;
         };
-        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let is_notification = req.get("id").is_none();
-        let response: Option<Value> = match method {
+        let response: Value = match method {
             "initialize" => {
-                let proto = req
+                let requested = req
                     .pointer("/params/protocolVersion")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("2024-11-05")
-                    .to_string();
-                Some(json!({
+                    .unwrap_or("");
+                // Negotiate: echo a version we actually support, else fall
+                // back to the oldest supported one (#6).
+                let proto = if supported_versions.contains(&requested) {
+                    requested
+                } else {
+                    "2024-11-05"
+                };
+                json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
@@ -339,14 +417,14 @@ fn run_mcp() {
                         "serverInfo": {"name": "fastsh-linux", "version": env!("CARGO_PKG_VERSION")},
                         "instructions": "Linux port of fastsh. Prefer run_batch for independent commands. Large output is distilled to a line-numbered map; retrieve exact lines from the spill file with the CLI `get` subcommand."
                     }
-                }))
+                })
             }
-            "ping" => Some(json!({"jsonrpc": "2.0", "id": id, "result": {}})),
-            "tools/list" => Some(json!({
+            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {"tools": tool_schemas()}
-            })),
+            }),
             "tools/call" => {
                 let name = req
                     .pointer("/params/name")
@@ -356,29 +434,38 @@ fn run_mcp() {
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let (text, is_error) = call_tool(&sessions, name, &args);
-                Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{"type": "text", "text": text}],
-                        "isError": is_error
-                    }
-                }))
+                match call_tool(&sessions, name, &args) {
+                    Ok((text, is_error)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": text}],
+                            "isError": is_error
+                        }
+                    }),
+                    Err((code, message)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": code, "message": message}
+                    }),
+                }
             }
-            _ if is_notification => None,
-            _ => Some(json!({
+            _ => json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {"code": -32601, "message": format!("method not found: {method}")}
-            })),
+            }),
         };
-        if let Some(resp) = response {
-            let mut out = stdout.lock();
-            let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap_or_default());
-            let _ = out.flush();
-        }
+        reply(&stdout, response);
     }
+    // Transport EOF: do not leave managed sessions behind (#12).
+    sessions.kill_all();
+}
+
+fn reply(stdout: &std::io::Stdout, resp: Value) {
+    let mut out = stdout.lock();
+    let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap_or_default());
+    let _ = out.flush();
 }
 
 // ---------------------------------------------------------------------------
@@ -400,7 +487,11 @@ fn flag_value(args: &[String], name: &str) -> Option<String> {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // args_os + lossy conversion: env::args() would panic on non-UTF-8 argv.
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
     if argv.is_empty() {
         run_mcp();
         return;
@@ -481,7 +572,7 @@ fn main() {
             } else {
                 println!(
                     "{}",
-                    digest::smart_digest(&text, DEFAULT_RUN_MAX_OUTPUT_BYTES)
+                    digest::smart_digest(&text, digest::DEFAULT_DIGEST_BUDGET_BYTES)
                 );
             }
         }
@@ -509,9 +600,26 @@ mod tests {
     }
 
     #[test]
+    fn mcp_invalid_args_are_jsonrpc_errors() {
+        let m = SessionManager::new();
+        assert_eq!(
+            call_tool(&m, "run", &json!({"cmd": 42})).unwrap_err().0,
+            -32602
+        );
+        assert_eq!(call_tool(&m, "nope", &json!({})).unwrap_err().0, -32602);
+        assert_eq!(
+            call_tool(&m, "run_batch", &json!({"cmds": ["echo a", 3]}))
+                .unwrap_err()
+                .0,
+            -32602
+        );
+    }
+
+    #[test]
     fn mcp_run_tool_echo() {
         let m = SessionManager::new();
-        let (text, is_err) = call_tool(&m, "run", &json!({"cmd": "echo mcp-ok"}));
+        let (text, is_err) =
+            call_tool(&m, "run", &json!({"cmd": "echo mcp-ok"})).expect("valid call");
         assert!(!is_err, "{text}");
         assert!(text.contains("mcp-ok"), "{text}");
     }

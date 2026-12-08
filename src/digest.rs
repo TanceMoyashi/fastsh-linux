@@ -44,18 +44,57 @@ pub fn spill_dir() -> PathBuf {
 }
 
 /// Save full text as a spill file and return its id (file stem) and path.
+/// The id combines time, pid, a process-local sequence and random bytes,
+/// and the file is created with O_EXCL so concurrent processes sharing one
+/// cache directory can never overwrite each other's spills
+/// (fact-check round 1, finding 4).
 pub fn save_spill(text: &str) -> std::io::Result<(String, PathBuf)> {
+    use std::io::Write;
     let dir = spill_dir();
     std::fs::create_dir_all(&dir)?;
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let id = format!("out-{ms}-{seq}");
-    let path = dir.join(format!("{id}.txt"));
-    std::fs::write(&path, text.as_bytes())?;
-    Ok((id, path))
+    let mut rand = [0u8; 8];
+    {
+        use std::io::Read;
+        let _ = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut rand))
+            .map_err(|_| {
+                // Fall back to time/pid-derived bytes if urandom is missing.
+                let t = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                rand = (t as u64 ^ ((std::process::id() as u64) << 32)).to_le_bytes();
+            });
+    }
+    let rand_hex: String = rand.iter().map(|b| format!("{b:02x}")).collect();
+    for _ in 0..16 {
+        let ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("out-{ms}-{}-{seq}-{rand_hex}", std::process::id());
+        let path = dir.join(format!("{id}.txt"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(text.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok((id, path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique spill id",
+    ))
 }
 
 pub fn load_spill(id_or_path: &str) -> std::io::Result<String> {
@@ -473,31 +512,16 @@ pub fn parse_sections(text: &str) -> Vec<Section> {
         return Vec::new();
     }
     let mut sections: Vec<Section> = Vec::new();
-    let mut start = 0usize; // 0-based
-    let mut heading = String::new();
+    let mut start = 0usize; // 0-based index of the current section's first line
+                            // Heading captured when the current section started. The full (trimmed)
+                            // first line is kept so `--section` lookup works on long headings too
+                            // (fact-check round 1, finding 10).
+    let mut cur_heading = lines[0].trim().to_string();
     let mut cur_level: Option<&'static str> = None;
-    let mut push =
-        |sections: &mut Vec<Section>, start: usize, end: usize, heading: &str, lines: &[&str]| {
-            if end < start {
-                return;
-            }
-            let h = if heading.is_empty() {
-                preview_of(lines[start])
-            } else {
-                heading.to_string()
-            };
-            sections.push(Section {
-                start_line: start + 1,
-                end_line: end + 1,
-                heading: h,
-                preview: preview_of(lines[start]),
-            });
-        };
     for i in 1..lines.len() {
-        let mut boundary = false;
+        let mut boundary: Option<String> = None;
         if parse_atx_heading(lines[i]).is_some() {
-            boundary = true;
-            heading = lines[i].trim().to_string();
+            boundary = Some(lines[i].trim().to_string());
             cur_level = None;
         } else if lines[i] == lines[i - 1] && !lines[i].trim().is_empty() {
             // identical-line run: keep together, do not split
@@ -506,30 +530,28 @@ pub fn parse_sections(text: &str) -> Vec<Section> {
                 // only split on level changes after a run of >=3 lines,
                 // to avoid one section per log line
                 if i - start >= 3 {
-                    boundary = true;
-                    heading = format!("[{lvl}] {}", preview_of(lines[i]));
+                    boundary = Some(format!("[{lvl}] {}", lines[i].trim()));
                 }
                 cur_level = Some(lvl);
             }
         }
-        if boundary {
-            // heading for the section that just ended is the previous one;
-            // recompute: the section ending at i-1 used the heading set when
-            // it started, which we tracked separately below.
-            push(&mut sections, start, i - 1, "", lines);
-            if let Some(last) = sections.last_mut() {
-                // restore heading captured at section start (stored in preview pass)
-                let _ = last;
-            }
+        if let Some(new_heading) = boundary {
+            sections.push(Section {
+                start_line: start + 1,
+                end_line: i, // (i-1 zero-based) + 1
+                heading: cur_heading.clone(),
+                preview: preview_of(lines[start]),
+            });
             start = i;
-            // The new section's heading is the boundary line itself.
-            // Store it by patching after push at the end; keep in a map.
-            // Simpler: record in a side vector via preview fallback is fine
-            // because heading lines are their own first line.
-            let _ = &heading;
+            cur_heading = new_heading;
         }
     }
-    push(&mut sections, start, lines.len() - 1, "", lines);
+    sections.push(Section {
+        start_line: start + 1,
+        end_line: lines.len(),
+        heading: cur_heading,
+        preview: preview_of(lines[start]),
+    });
     sections
 }
 
@@ -572,8 +594,8 @@ pub fn smart_digest(text: &str, budget_bytes: usize) -> String {
     let lead_lines = lead.lines().count().max(1);
     let mut map = String::new();
     for s in &sections {
-        if s.start_line <= lead_lines && sections.len() > 1 {
-            continue; // already shown in the lead
+        if s.end_line <= lead_lines && sections.len() > 1 {
+            continue; // fully shown in the lead
         }
         map.push_str(&format!("L{}-{} {}\n", s.start_line, s.end_line, s.heading));
     }
@@ -652,20 +674,37 @@ pub fn format_output(
     compact: bool,
 ) -> (String, usize, Option<String>) {
     let clean = strip_ansi(raw);
-    let body = if compact { fold_compact(&clean) } else { clean };
-    let raw_bytes = body.len();
-    if budget_bytes == 0 || raw_bytes <= budget_bytes {
+    let raw_bytes = clean.len();
+    if budget_bytes == 0 {
+        let body = if compact { fold_compact(&clean) } else { clean };
         return (body, raw_bytes, None);
     }
-    match save_spill(&body) {
-        Ok((id, path)) => {
-            // Reserve room for the footer line.
+    if raw_bytes <= budget_bytes {
+        let body = if compact { fold_compact(&clean) } else { clean };
+        return (body, raw_bytes, None);
+    }
+    // Over budget: the spill ALWAYS stores the complete ANSI-stripped
+    // transcript, and line numbers in the map refer to it. Compaction is
+    // only an inline presentation for outputs that fit (fact-check round 1,
+    // finding 8).
+    match save_spill(&clean) {
+        Ok((id, _path)) => {
+            // Reserve room for a short, id-based retrieval hint FIRST, so a
+            // small budget or a long cache path can never truncate the id
+            // away (finding 9).
             let footer = format!(
-                "\n[full output saved: {} — retrieve with `fastsh-linux get {id} --lines A-B | --find \"...\" | --section \"...\"`]",
-                path.display()
+                "\n[spill id: {id} — retrieve: `fastsh-linux get {id} --lines A-B | --find \"...\" | --section \"...\"`]"
             );
-            let map_budget = budget_bytes.saturating_sub(footer.len()).max(300);
-            let mut out = smart_digest(&body, map_budget);
+            if budget_bytes <= footer.len() + 16 {
+                let card = format!("[{raw_bytes}B output spilled] {footer}");
+                return (
+                    truncate_utf8_fence_safe(&card, budget_bytes),
+                    raw_bytes,
+                    Some(id),
+                );
+            }
+            let map_budget = budget_bytes - footer.len();
+            let mut out = smart_digest(&clean, map_budget);
             out.push_str(&footer);
             if out.len() > budget_bytes {
                 out = truncate_utf8_fence_safe(&out, budget_bytes);
@@ -675,7 +714,7 @@ pub fn format_output(
         Err(e) => {
             let note = format!("failed to save full output: {e}");
             (
-                truncate_head_tail_strict(&body, budget_bytes, &note),
+                truncate_head_tail_strict(&clean, budget_bytes, &note),
                 raw_bytes,
                 None,
             )
@@ -776,5 +815,33 @@ mod tests {
         let id = id.expect("should spill");
         let loaded = load_spill(&id).unwrap();
         assert_eq!(loaded, big);
+    }
+    #[test]
+    fn spill_ids_are_unique_across_calls() {
+        std::env::set_var(
+            "XDG_CACHE_HOME",
+            std::env::temp_dir().join("fastsh-linux-test-cache2"),
+        );
+        let (a, _) = save_spill("one").unwrap();
+        let (b, _) = save_spill("two").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(load_spill(&a).unwrap(), "one");
+        assert_eq!(load_spill(&b).unwrap(), "two");
+    }
+
+    #[test]
+    fn compact_spill_keeps_the_complete_transcript() {
+        std::env::set_var(
+            "XDG_CACHE_HOME",
+            std::env::temp_dir().join("fastsh-linux-test-cache3"),
+        );
+        let mut big = String::new();
+        for i in 0..2000 {
+            big.push_str(&format!("Compiling crate_{i} v1.0\n"));
+        }
+        let (_out, raw, id) = format_output(&big, 8_800, true);
+        assert_eq!(raw, big.len());
+        let id = id.expect("compact mode must still spill the full transcript");
+        assert_eq!(load_spill(&id).unwrap(), big);
     }
 }

@@ -21,18 +21,25 @@ The upstream snapshot used is commit
 57e79e390f929c9c7e908726b9a6d6493b14c919 (fastsh v1.1.0), verified on
 2026-12-08 (see PORTING.md for the license-verification record).
 
-Upstream modules from which code was ported or adapted:
+Modules from which CODE was ported or adapted (MIT terms apply to those
+portions):
 
-  - src/digest.rs  (structural map / smart_digest, fence-safe truncation)
-  - src/output.rs  (strip_ansi, UTF-8 boundary truncation, fold_compact,
-                    byte budgets and spill-file concept)
-  - src/main.rs    (the three-tool MCP surface: run / run_batch / session,
-                    and their argument shapes)
-  - src/session.rs (session tool semantics: start / read / write / kill)
+  - src/digest.rs  (upstream src/digest.rs + src/output.rs: structural
+                    map / smart_digest, fence-safe truncation, strip_ansi,
+                    UTF-8 boundary truncation, fold_compact, byte budgets
+                    and the spill-file concept)
+  - src/main.rs    (upstream src/main.rs: the three-tool MCP surface —
+                    run / run_batch / session — and their argument shapes;
+                    the transport itself is an independent implementation)
 
-Concepts acknowledged (independently re-implemented for Linux, no upstream
-code copied): the orphan-pipe close of src/runner_win.rs (implemented here
-with Unix process groups), and the doctor self-check of src/session.rs.
+Interfaces and concepts followed, with INDEPENDENT implementations
+(Apache-2.0, no upstream code copied):
 
-Per-file provenance, including which files are code ports and which are
-original implementations, is recorded in PORTING.md.
+  - src/session.rs follows the session tool semantics of upstream
+    src/session.rs (start / read / write / kill, `s<N>` ids).
+  - src/runner.rs implements the orphan-pipe close concept of upstream
+    src/runner_win.rs with Unix process groups.
+  - The doctor self-check is an independent implementation.
+
+Per-file provenance is recorded in PORTING.md, which is authoritative
+where this file summarises.

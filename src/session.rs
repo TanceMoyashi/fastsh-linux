@@ -59,7 +59,19 @@ impl SessionManager {
         }
         let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         let pid = child.id();
-        let stdin = child.stdin.take();
+        let stdin = child.stdin.take().map(|w| {
+            // Non-blocking stdin: a session whose child never reads must not
+            // be able to stall the whole (single-threaded) MCP server
+            // (fact-check round 1, finding 12).
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                let flags = libc::fcntl(w.as_raw_fd(), libc::F_GETFL);
+                if flags >= 0 {
+                    libc::fcntl(w.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            w
+        });
         let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
         for src in [
             child
@@ -106,7 +118,10 @@ impl SessionManager {
         let s = map
             .get_mut(id)
             .ok_or_else(|| format!("unknown session '{id}'"))?;
-        let exited = matches!(s.child.try_wait(), Ok(Some(_)));
+        // Peek without reaping: the zombie leader keeps its PGID reserved,
+        // so a later kill() cannot hit a reused process group
+        // (fact-check round 1, finding 1).
+        let exited = crate::runner::peek_exit(s.child.id()).is_some();
         let data = {
             let mut b = s.buffer.lock().unwrap();
             let d = String::from_utf8_lossy(&b).into_owned();
@@ -127,12 +142,35 @@ impl SessionManager {
             .ok_or_else(|| format!("unknown session '{id}'"))?;
         match &mut s.stdin {
             Some(w) => {
-                w.write_all(input.as_bytes())
-                    .and_then(|_| w.flush())
-                    .map_err(|e| format!("write failed: {e}"))?;
+                // stdin is non-blocking: write what fits and report a full
+                // pipe instead of stalling (finding 12).
+                let bytes = input.as_bytes();
+                let mut written = 0usize;
+                while written < bytes.len() {
+                    match w.write(&bytes[written..]) {
+                        Ok(0) => break,
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            return Ok(format!(
+                                "[stdin busy: wrote {written}/{} bytes; child is not reading]",
+                                bytes.len()
+                            ));
+                        }
+                        Err(e) => return Err(format!("write failed: {e}")),
+                    }
+                }
+                let _ = w.flush();
                 Ok(String::new())
             }
             None => Err("session stdin closed".to_string()),
+        }
+    }
+
+    /// Kill every live session (used when the MCP transport hits EOF).
+    pub fn kill_all(&self) {
+        let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            let _ = self.kill(&id);
         }
     }
 

@@ -464,6 +464,7 @@ pub struct Section {
     /// 1-based, inclusive
     pub end_line: usize,
     pub heading: String,
+    #[allow(dead_code)] // kept for API parity with upstream Chunk::preview
     pub preview: String,
 }
 

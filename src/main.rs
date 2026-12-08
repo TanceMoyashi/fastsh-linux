@@ -32,7 +32,11 @@ fn combined_output(out: &runner::RunOutput) -> String {
 }
 
 fn footer(out: &runner::RunOutput) -> String {
-    let mut f = format!("[{}ms · exit {}]", out.elapsed_ms, out.exit_code);
+    let mut f = format!(
+        "[{}ms · exit {}]",
+        out.elapsed_ms,
+        out.effective_exit_code()
+    );
     if out.timed_out {
         f.push_str(" [timed out — process group killed]");
     } else if out.orphan_pipe_cut {
@@ -69,6 +73,11 @@ fn do_run(
 ) -> (String, i32) {
     let (raw, code, foot) = run_raw(cmd, cwd, timeout_ms);
     // Reserve room for the status footer inside the byte budget (#9).
+    // If the footer alone eats the whole budget, return just the footer
+    // (a zero body budget would otherwise mean "unlimited").
+    if budget > 0 && budget <= foot.len() + 1 {
+        return (foot, code);
+    }
     let body_budget = if budget == 0 {
         0
     } else {
@@ -284,7 +293,13 @@ fn call_tool(
             Some(_) => Err((-32602, format!("argument `{k}` must be an integer"))),
         }
     };
-    let get_bool = |k: &str| args.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+    let typed_bool = |k: &str| -> Result<bool, (i64, String)> {
+        match args.get(k) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err((-32602, format!("argument `{k}` must be a boolean"))),
+        }
+    };
     match name {
         "run" => {
             let Some(cmd) = typed_str("cmd")? else {
@@ -298,7 +313,7 @@ fn call_tool(
                 typed_str("cwd")?,
                 typed_u64("timeout_ms")?,
                 budget,
-                get_bool("compact"),
+                typed_bool("compact")?,
             );
             Ok((text, code != 0))
         }
@@ -325,7 +340,7 @@ fn call_tool(
                 typed_str("cwd")?,
                 typed_u64("timeout_ms")?,
                 budget,
-                get_bool("compact"),
+                typed_bool("compact")?,
             );
             Ok((text, fail))
         }
@@ -333,6 +348,20 @@ fn call_tool(
             let Some(action) = typed_str("action")? else {
                 return invalid("session requires `action`");
             };
+            // Action-specific required fields are argument errors (-32602),
+            // not tool-execution failures (#7).
+            match action {
+                "start" if typed_str("cmd")?.is_none() => {
+                    return invalid("session start requires `cmd`")
+                }
+                "read" | "kill" if typed_str("id")?.is_none() => {
+                    return invalid("session read/kill requires `id`")
+                }
+                "write" if typed_str("id")?.is_none() || typed_str("input")?.is_none() => {
+                    return invalid("session write requires `id` and `input`")
+                }
+                _ => {}
+            }
             match do_session(
                 sessions,
                 action,
@@ -380,6 +409,22 @@ fn run_mcp() {
                 continue;
             }
         };
+        if !req.is_object() {
+            reply(
+                &stdout,
+                json!({"jsonrpc": "2.0", "id": null,
+                       "error": {"code": -32600, "message": "invalid request: not a JSON object"}}),
+            );
+            continue;
+        }
+        if req.get("id").is_some() && req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+            reply(
+                &stdout,
+                json!({"jsonrpc": "2.0", "id": req.get("id").cloned().unwrap_or(Value::Null),
+                       "error": {"code": -32600, "message": "invalid request: jsonrpc must be \"2.0\""}}),
+            );
+            continue;
+        }
         let is_notification = req.get("id").is_none();
         let method = req.get("method").and_then(|v| v.as_str());
         // Notifications are never answered and never invoke tools (#5).

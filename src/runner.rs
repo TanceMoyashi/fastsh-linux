@@ -82,13 +82,13 @@ pub(crate) fn peek_exit(pid: u32) -> Option<i32> {
         if r != 0 {
             return None;
         }
-        if info.si_pid == 0 {
+        if info.si_pid() == 0 {
             return None; // WNOHANG: no state change
         }
-        // si_status is the exit status for CLD_EXITED, or the signal
+        // si_status() is the exit status for CLD_EXITED, or the signal
         // number for CLD_KILLED / CLD_DUMPED.
-        if info.si_code == libc::CLD_EXITED {
-            Some(info.si_status)
+        if info.si_code() == libc::CLD_EXITED {
+            Some(info.si_status())
         } else {
             Some(-1)
         }
@@ -103,7 +103,9 @@ struct PipeSink {
 
 fn spawn_reader_into<R: Read + Send + 'static>(mut src: R, sink: Arc<PipeSink>) {
     let builder = std::thread::Builder::new();
+    let thread_sink = sink.clone();
     let spawned = builder.spawn(move || {
+        let sink = thread_sink;
         let mut chunk = [0u8; 8192];
         loop {
             match src.read(&mut chunk) {
@@ -169,8 +171,10 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
 
     // Wait for exit WITHOUT reaping (WNOWAIT), enforcing the timeout.
     let mut timed_out = false;
+    let mut exit_observed = false;
     let exit_code = loop {
         if let Some(code) = peek_exit(pid) {
+            exit_observed = true;
             break code;
         }
         if timeout_ms > 0 && t0.elapsed() >= Duration::from_millis(timeout_ms) {
@@ -182,6 +186,7 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
             while Instant::now() < term_deadline {
                 if let Some(c) = peek_exit(pid) {
                     code = Some(c);
+                    exit_observed = true;
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -194,6 +199,7 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
                 while Instant::now() < kill_deadline {
                     if let Some(c) = peek_exit(pid) {
                         code = Some(c);
+                        exit_observed = true;
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(2));
@@ -216,12 +222,18 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    if cut && !timed_out {
+    if cut || timed_out {
         // Final group signal, sent while the leader is still unreaped.
+        // On timeout this runs even when the leader exited during the TERM
+        // grace, so descendants that ignored SIGTERM do not survive
+        // (fact-check round 2, finding 3).
         kill_process_group(pid, libc::SIGKILL);
     }
-    // Now it is safe to reap the leader.
-    let _ = child.wait();
+    // Now it is safe to reap the leader — but only when its exit was
+    // actually observed; otherwise wait() could block.
+    if exit_observed {
+        let _ = child.wait();
+    }
 
     let stdout = String::from_utf8_lossy(&out_sink.buf.lock().unwrap()).into_owned();
     let stderr = String::from_utf8_lossy(&err_sink.buf.lock().unwrap()).into_owned();

@@ -591,7 +591,10 @@ pub fn smart_digest(text: &str, budget_bytes: usize) -> String {
         end
     };
     let lead = truncate_utf8_fence_safe(text[..lead_end_byte].trim(), lead_budget);
-    let lead_lines = lead.lines().count().max(1);
+    // Source lines fully covered by the lead, counted on the SOURCE bytes
+    // (rendered-line counting miscounts when the first line is clipped)
+    // (fact-check round 2, finding 10).
+    let lead_lines = text[..lead_end_byte].matches('\n').count().max(1);
     let mut map = String::new();
     for s in &sections {
         if s.end_line <= lead_lines && sections.len() > 1 {

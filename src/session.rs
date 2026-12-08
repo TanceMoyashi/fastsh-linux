@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 
 struct Session {
     child: Child,
-    stdin: Option<ChildStdin>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
     buffer: Arc<Mutex<Vec<u8>>>,
 }
 
@@ -59,19 +59,7 @@ impl SessionManager {
         }
         let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
         let pid = child.id();
-        let stdin = child.stdin.take().map(|w| {
-            // Non-blocking stdin: a session whose child never reads must not
-            // be able to stall the whole (single-threaded) MCP server
-            // (fact-check round 1, finding 12).
-            use std::os::unix::io::AsRawFd;
-            unsafe {
-                let flags = libc::fcntl(w.as_raw_fd(), libc::F_GETFL);
-                if flags >= 0 {
-                    libc::fcntl(w.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
-                }
-            }
-            w
-        });
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
         let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
         for src in [
             child
@@ -136,33 +124,39 @@ impl SessionManager {
     }
 
     pub fn write(&self, id: &str, input: &str) -> Result<String, String> {
-        let mut map = self.sessions.lock().unwrap();
-        let s = map
-            .get_mut(id)
-            .ok_or_else(|| format!("unknown session '{id}'"))?;
-        match &mut s.stdin {
-            Some(w) => {
-                // stdin is non-blocking: write what fits and report a full
-                // pipe instead of stalling (finding 12).
-                let bytes = input.as_bytes();
-                let mut written = 0usize;
-                while written < bytes.len() {
-                    match w.write(&bytes[written..]) {
-                        Ok(0) => break,
-                        Ok(n) => written += n,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            return Ok(format!(
-                                "[stdin busy: wrote {written}/{} bytes; child is not reading]",
-                                bytes.len()
-                            ));
-                        }
-                        Err(e) => return Err(format!("write failed: {e}")),
-                    }
+        // The actual write runs on a helper thread with a timeout: a child
+        // that never reads its stdin must not stall the single-threaded MCP
+        // server (fact-check rounds 1-2, finding 12). The stdin handle is
+        // shared, so a blocked helper thread does not lock out later calls
+        // (including kill).
+        let stdin = {
+            let map = self.sessions.lock().unwrap();
+            let s = map
+                .get(id)
+                .ok_or_else(|| format!("unknown session '{id}'"))?;
+            s.stdin.clone()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let data = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let mut guard = stdin.lock().unwrap();
+                match guard.as_mut() {
+                    Some(w) => w
+                        .write_all(&data)
+                        .and_then(|_| w.flush())
+                        .map_err(|e| format!("write failed: {e}")),
+                    None => Err("session stdin closed".to_string()),
                 }
-                let _ = w.flush();
-                Ok(String::new())
+            })();
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(std::time::Duration::from_millis(3_000)) {
+            Ok(Ok(())) => Ok(String::new()),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                Ok("[stdin busy: child is not reading; write timed out after 3000ms]".to_string())
             }
-            None => Err("session stdin closed".to_string()),
         }
     }
 

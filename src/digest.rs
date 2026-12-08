@@ -729,6 +729,10 @@ pub fn format_output(
 mod tests {
     use super::*;
 
+    // Tests that touch the spill cache share the process-global
+    // XDG_CACHE_HOME variable, so they must not run concurrently.
+    static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn strips_csi_and_osc() {
         assert_eq!(strip_ansi("\x1b[31mred\x1b[0m plain"), "red plain");
@@ -806,6 +810,7 @@ mod tests {
 
     #[test]
     fn format_output_spills_when_over_budget() {
+        let _guard = CACHE_LOCK.lock().unwrap();
         // Use a private cache dir for the test.
         std::env::set_var(
             "XDG_CACHE_HOME",
@@ -821,6 +826,7 @@ mod tests {
     }
     #[test]
     fn spill_ids_are_unique_across_calls() {
+        let _guard = CACHE_LOCK.lock().unwrap();
         std::env::set_var(
             "XDG_CACHE_HOME",
             std::env::temp_dir().join("fastsh-linux-test-cache2"),
@@ -834,6 +840,7 @@ mod tests {
 
     #[test]
     fn compact_spill_keeps_the_complete_transcript() {
+        let _guard = CACHE_LOCK.lock().unwrap();
         std::env::set_var(
             "XDG_CACHE_HOME",
             std::env::temp_dir().join("fastsh-linux-test-cache3"),

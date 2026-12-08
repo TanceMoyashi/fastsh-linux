@@ -16,7 +16,7 @@
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,13 @@ pub const DEFAULT_ORPHAN_GRACE_MS: u64 = 150;
 /// Exit code reported for a timed-out command (mirrors GNU timeout).
 pub const TIMEOUT_EXIT_CODE: i32 = 124;
 
+/// Hard cap on captured output, stdout + stderr combined (audit
+/// 2026-12-08, Medium: capture had no memory bound). Readers keep draining
+/// the pipes past the cap — excess bytes are dropped, not back-pressured —
+/// so the command is never blocked or killed by the cap; the result is
+/// flagged with `output_truncated` instead.
+pub const MAX_CAPTURE_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct RunOutput {
     pub stdout: String,
@@ -46,6 +53,9 @@ pub struct RunOutput {
     /// True when output was cut short because a grandchild held a pipe open
     /// past the grace period and the process group was killed.
     pub orphan_pipe_cut: bool,
+    /// True when captured output hit MAX_CAPTURE_BYTES and excess bytes
+    /// were dropped (the process itself was left running).
+    pub output_truncated: bool,
 }
 
 impl RunOutput {
@@ -95,10 +105,53 @@ pub(crate) fn peek_exit(pid: u32) -> Option<i32> {
     }
 }
 
-#[derive(Default)]
 struct PipeSink {
     buf: Mutex<Vec<u8>>,
     done: AtomicBool,
+    /// Combined captured bytes across both sinks (the cap budget).
+    total: Arc<AtomicUsize>,
+    /// Set when any byte had to be dropped because of the cap.
+    truncated: Arc<AtomicBool>,
+}
+
+impl PipeSink {
+    fn new(total: Arc<AtomicUsize>, truncated: Arc<AtomicBool>) -> Self {
+        Self {
+            buf: Mutex::new(Vec::new()),
+            done: AtomicBool::new(false),
+            total,
+            truncated,
+        }
+    }
+
+    /// Append as much of `bytes` as the remaining combined budget allows.
+    /// Always consumes the input (the reader keeps draining the pipe);
+    /// excess bytes are dropped and recorded in `truncated`.
+    fn push(&self, bytes: &[u8]) {
+        let mut cur = self.total.load(Ordering::SeqCst);
+        let take = loop {
+            let room = MAX_CAPTURE_BYTES.saturating_sub(cur);
+            let take = room.min(bytes.len());
+            if take == 0 {
+                break 0;
+            }
+            match self.total.compare_exchange(
+                cur,
+                cur + take,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break take,
+                Err(actual) => cur = actual,
+            }
+        };
+        if take < bytes.len() {
+            self.truncated.store(true, Ordering::SeqCst);
+        }
+        if take > 0 {
+            self.buf.lock().unwrap().extend_from_slice(&bytes[..take]);
+        }
+    }
 }
 
 fn spawn_reader_into<R: Read + Send + 'static>(mut src: R, sink: Arc<PipeSink>) {
@@ -110,7 +163,7 @@ fn spawn_reader_into<R: Read + Send + 'static>(mut src: R, sink: Arc<PipeSink>) 
         loop {
             match src.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => sink.buf.lock().unwrap().extend_from_slice(&chunk[..n]),
+                Ok(n) => sink.push(&chunk[..n]),
                 Err(_) => break,
             }
         }
@@ -164,8 +217,13 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
     }
     let mut child: Child = command.spawn()?;
     let pid = child.id();
-    let out_sink = Arc::new(PipeSink::default());
-    let err_sink = Arc::new(PipeSink::default());
+    let capture_total = Arc::new(AtomicUsize::new(0));
+    let capture_truncated = Arc::new(AtomicBool::new(false));
+    let out_sink = Arc::new(PipeSink::new(
+        capture_total.clone(),
+        capture_truncated.clone(),
+    ));
+    let err_sink = Arc::new(PipeSink::new(capture_total, capture_truncated.clone()));
     spawn_reader_into(child.stdout.take().expect("piped stdout"), out_sink.clone());
     spawn_reader_into(child.stderr.take().expect("piped stderr"), err_sink.clone());
 
@@ -244,6 +302,7 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
         elapsed_ms: t0.elapsed().as_millis() as u64,
         timed_out,
         orphan_pipe_cut: cut && !timed_out,
+        output_truncated: capture_truncated.load(Ordering::SeqCst),
     })
 }
 
@@ -301,6 +360,58 @@ mod tests {
         let out = run_command("trap 'exit 0' TERM; sleep 30", &o).unwrap();
         assert!(out.timed_out, "{out:?}");
         assert_eq!(out.effective_exit_code(), TIMEOUT_EXIT_CODE);
+    }
+
+    #[test]
+    fn capture_cap_drops_excess_and_flags_truncation() {
+        let o = RunnerOpts {
+            timeout_ms: Some(20_000),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        // ~34 MB on stdout: over the 32 MB combined cap.
+        let out = run_command("head -c 34000000 /dev/zero | tr '\\0' 'a'", &o).unwrap();
+        assert_eq!(out.exit_code, 0, "cap must not kill the command: {out:?}");
+        assert!(out.output_truncated, "expected truncation flag: {out:?}");
+        assert_eq!(
+            out.stdout.len(),
+            MAX_CAPTURE_BYTES,
+            "readers drain to EOF, so exactly the cap is retained"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(15),
+            "reader must keep draining, took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn capture_cap_is_combined_across_stdout_and_stderr() {
+        let o = RunnerOpts {
+            timeout_ms: Some(20_000),
+            ..Default::default()
+        };
+        // ~20 MB on each stream concurrently: 40 MB total over the cap.
+        let out = run_command(
+            "{ head -c 20000000 /dev/zero | tr '\\0' 'a'; } & { head -c 20000000 /dev/zero | tr '\\0' 'b' >&2; } & wait",
+            &o,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert!(out.output_truncated, "{out:?}");
+        assert_eq!(
+            out.stdout.len() + out.stderr.len(),
+            MAX_CAPTURE_BYTES,
+            "combined retained bytes must equal the cap (stdout {}, stderr {})",
+            out.stdout.len(),
+            out.stderr.len()
+        );
+    }
+
+    #[test]
+    fn small_output_is_not_flagged_truncated() {
+        let out = run_command("echo tiny", &opts()).unwrap();
+        assert!(!out.output_truncated);
     }
 
     #[test]

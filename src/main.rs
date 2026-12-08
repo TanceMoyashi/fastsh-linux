@@ -42,13 +42,24 @@ fn footer(out: &runner::RunOutput) -> String {
     } else if out.orphan_pipe_cut {
         f.push_str(" [orphan pipe cut after grace period]");
     }
+    if out.output_truncated {
+        f.push_str(&format!(
+            " [output truncated at {}B capture cap]",
+            runner::MAX_CAPTURE_BYTES
+        ));
+    }
     f
 }
 
-/// Run once and return (raw combined text, effective exit code, footer).
+/// Run once and return (raw combined text, effective exit code, footer,
+/// capture-truncated flag).
 /// Presentation (digest / budget) is applied by callers so that batch mode
 /// can spill the *complete* combined transcript (fact-check round 1, #8).
-fn run_raw(cmd: &str, cwd: Option<&str>, timeout_ms: Option<u64>) -> (String, i32, String) {
+fn run_raw(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+) -> (String, i32, String, bool) {
     let opts = RunnerOpts {
         timeout_ms,
         cwd: cwd.map(|s| s.to_string()),
@@ -58,9 +69,10 @@ fn run_raw(cmd: &str, cwd: Option<&str>, timeout_ms: Option<u64>) -> (String, i3
         Ok(out) => {
             let raw = combined_output(&out);
             let foot = footer(&out);
-            (raw, out.effective_exit_code(), foot)
+            let truncated = out.output_truncated;
+            (raw, out.effective_exit_code(), foot, truncated)
         }
-        Err(e) => (format!("run failed: {e}"), 1, "[error]".to_string()),
+        Err(e) => (format!("run failed: {e}"), 1, "[error]".to_string(), false),
     }
 }
 
@@ -71,7 +83,7 @@ fn do_run(
     budget: usize,
     compact: bool,
 ) -> (String, i32) {
-    let (raw, code, foot) = run_raw(cmd, cwd, timeout_ms);
+    let (raw, code, foot, _) = run_raw(cmd, cwd, timeout_ms);
     // Reserve room for the status footer inside the byte budget (#9).
     // If the footer alone eats the whole budget, return just the footer
     // (a zero body budget would otherwise mean "unlimited").
@@ -104,6 +116,7 @@ fn do_batch(
     const MAX_PARALLEL: usize = 16;
     let mut combined = String::new();
     let mut any_fail = false;
+    let mut any_truncated = false;
     let mut idx = 0usize;
     for wave in cmds.chunks(MAX_PARALLEL) {
         let mut handles = Vec::new();
@@ -117,9 +130,12 @@ fn do_batch(
         for h in handles {
             idx += 1;
             match h.join() {
-                Ok((raw, code, foot)) => {
+                Ok((raw, code, foot, truncated)) => {
                     if code != 0 {
                         any_fail = true;
+                    }
+                    if truncated {
+                        any_truncated = true;
                     }
                     let body = raw.trim_end_matches('\n');
                     combined.push_str(&format!("=== job {idx} ===\n{body}\n{foot}\n"));
@@ -131,7 +147,19 @@ fn do_batch(
             }
         }
     }
-    let (rendered, _, _) = digest::format_output(combined.trim_end(), budget, compact);
+    let (mut rendered, _, _) = digest::format_output(combined.trim_end(), budget, compact);
+    // The per-job footers live inside the digested text and can be cut by
+    // distillation; repeat the capture-cap notice outside it so it cannot
+    // be hidden (fact-check 0.1.2 round 1).
+    if any_truncated {
+        if !rendered.is_empty() && !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        rendered.push_str(&format!(
+            "[output truncated at {}B capture cap in at least one job]",
+            runner::MAX_CAPTURE_BYTES
+        ));
+    }
     (rendered, any_fail)
 }
 
@@ -518,7 +546,7 @@ fn reply(stdout: &std::io::Stdout, resp: Value) {
 // ---------------------------------------------------------------------------
 
 fn usage() -> &'static str {
-    "fastsh-linux — Linux port of fastsh (MCP command runner with smart output distillation)\n\nUSAGE:\n  fastsh-linux                Start the MCP stdio server (same as `mcp`)\n  fastsh-linux mcp            Start the MCP stdio server\n  fastsh-linux run <cmd> [--cwd DIR] [--timeout-ms N] [--max-output-bytes N] [--compact]\n  fastsh-linux run_batch <cmd> [<cmd> ...] [--cwd DIR] [--timeout-ms N] [--max-output-bytes N]\n  fastsh-linux get <id|path> [--lines A-B | --find PAT | --section NAME]\n  fastsh-linux doctor         Quick self-measurement (shell spawn + digest)\n  fastsh-linux --version\n"
+    "fastsh-linux — Linux port of fastsh (MCP command runner with smart output distillation)\n\nUSAGE:\n  fastsh-linux                Start the MCP stdio server (same as `mcp`)\n  fastsh-linux mcp            Start the MCP stdio server\n  fastsh-linux run <cmd> [--cwd DIR] [--timeout-ms N] [--max-output-bytes N] [--compact]\n  fastsh-linux run_batch <cmd> [<cmd> ...] [--cwd DIR] [--timeout-ms N] [--max-output-bytes N]\n  fastsh-linux get <id> [--lines A-B | --find PAT | --section NAME]   (spill id only; paths are rejected)\n  fastsh-linux doctor         Quick self-measurement (shell spawn + digest)\n  fastsh-linux --version\n"
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -592,9 +620,16 @@ fn main() {
         }
         "get" => {
             let Some(id) = argv.get(1) else {
-                eprintln!("get requires a spill id or path\n{}", usage());
+                eprintln!("get requires a spill id\n{}", usage());
                 std::process::exit(2);
             };
+            if id.contains('/') || id.contains('\\') {
+                eprintln!(
+                    "get takes a spill id only, not a path: '{id}'\n{}",
+                    usage()
+                );
+                std::process::exit(2);
+            }
             let text = match digest::load_spill(id) {
                 Ok(t) => t,
                 Err(e) => {
@@ -658,6 +693,13 @@ mod tests {
                 .0,
             -32602
         );
+    }
+
+    #[test]
+    fn usage_describes_get_as_spill_id_only() {
+        let u = usage();
+        assert!(u.contains("get <id>"), "{u}");
+        assert!(!u.contains("<id|path>"), "get must not advertise paths: {u}");
     }
 
     #[test]

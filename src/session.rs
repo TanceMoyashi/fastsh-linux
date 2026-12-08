@@ -17,6 +17,11 @@ struct Session {
     child: Child,
     stdin: Option<ChildStdin>,
     buffer: Arc<Mutex<Vec<u8>>>,
+    /// Set by the reader threads when buffered (not-yet-read) output hit
+    /// crate::runner::MAX_CAPTURE_BYTES and bytes were dropped
+    /// (audit 2026-12-08, Medium: capture had no memory bound). Readers
+    /// keep draining the pipes; the process is not killed.
+    truncated: Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub struct SessionManager {
@@ -80,6 +85,7 @@ impl SessionManager {
             None => None,
         };
         let buffer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let truncated = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for src in [
             child
                 .stdout
@@ -92,12 +98,24 @@ impl SessionManager {
         ] {
             if let Some(mut s) = src {
                 let buf = buffer.clone();
+                let trunc = truncated.clone();
                 std::thread::spawn(move || {
                     let mut chunk = [0u8; 4096];
                     loop {
                         match s.read(&mut chunk) {
                             Ok(0) => break,
-                            Ok(n) => buf.lock().unwrap().extend_from_slice(&chunk[..n]),
+                            Ok(n) => {
+                                let mut b = buf.lock().unwrap();
+                                let room = crate::runner::MAX_CAPTURE_BYTES
+                                    .saturating_sub(b.len());
+                                let take = room.min(n);
+                                if take < n {
+                                    trunc.store(true, Ordering::SeqCst);
+                                }
+                                if take > 0 {
+                                    b.extend_from_slice(&chunk[..take]);
+                                }
+                            }
                             Err(_) => break,
                         }
                     }
@@ -111,6 +129,7 @@ impl SessionManager {
                 child,
                 stdin,
                 buffer,
+                truncated,
             },
         );
         Ok(format!("session {id} started (pid {pid})"))
@@ -129,13 +148,30 @@ impl SessionManager {
         // so a later kill() cannot hit a reused process group
         // (fact-check round 1, finding 1).
         let exited = crate::runner::peek_exit(s.child.id()).is_some();
-        let data = {
+        // Drain the buffer AND snapshot/reset the truncation flag under
+        // the same lock: reader threads can only drop bytes while holding
+        // this mutex, so the flag can never describe a later batch
+        // (fact-check 0.1.2 round 1).
+        let (mut data, was_truncated) = {
             let mut b = s.buffer.lock().unwrap();
             let d = String::from_utf8_lossy(&b).into_owned();
             b.clear();
-            d
+            let t = s.truncated.swap(false, Ordering::SeqCst);
+            (d, t)
         };
+        if was_truncated {
+            if !data.is_empty() && !data.ends_with('\n') {
+                data.push('\n');
+            }
+            data.push_str(&format!(
+                "[output truncated: session buffer hit the {}-byte capture cap; excess bytes were dropped]",
+                crate::runner::MAX_CAPTURE_BYTES
+            ));
+        }
         if exited {
+            if !data.is_empty() && !data.ends_with('\n') {
+                data.push('\n');
+            }
             Ok(format!("{data}[session {id} exited]"))
         } else {
             Ok(data)
@@ -212,5 +248,44 @@ mod tests {
         assert!(out.contains("hello session"), "got: {out}");
         assert!(m.kill(id).unwrap().contains("killed"));
         assert!(m.read(id, None).is_err());
+    }
+
+    #[test]
+    fn buffer_cap_drops_excess_and_marks_truncation() {
+        let m = SessionManager::new();
+        // ~34 MB without reading in between: over the 32 MB buffer cap.
+        m.start(
+            "head -c 34000000 /dev/zero | tr '\\0' 'b'; echo SESSION_DONE",
+            None,
+        )
+        .unwrap();
+        let id = "s1";
+        // Do not read while producing: the buffer must fill to the cap and
+        // the excess (~2 MB) must be dropped by the reader threads. Only
+        // then drain once and check the bound and the marker.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        let out = m.read(id, None).unwrap();
+        assert!(
+            out.len() <= crate::runner::MAX_CAPTURE_BYTES + 4096,
+            "buffer must stay bounded, got {} bytes",
+            out.len()
+        );
+        assert_eq!(
+            out.matches("[output truncated:").count(),
+            1,
+            "marker must appear exactly once in the first read"
+        );
+        // The producer has finished by now: the exit must be reported, and
+        // the truncation marker must not repeat on a later read.
+        let out2 = m.read(id, None).unwrap();
+        assert!(
+            out.contains("[session s1 exited]") || out2.contains("[session s1 exited]"),
+            "producer completion not reported: {out2:.100}"
+        );
+        assert!(
+            !out2.contains("[output truncated:"),
+            "marker must be reported once, got: {out2:.100}"
+        );
+        let _ = m.kill(id);
     }
 }

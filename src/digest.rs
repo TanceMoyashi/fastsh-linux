@@ -43,6 +43,128 @@ pub fn spill_dir() -> PathBuf {
     cache_dir().join("outputs")
 }
 
+/// Spill files older than this are deleted on the next `save_spill`
+/// (audit 2026-12-08, Medium: spills had no automatic expiry).
+pub const SPILL_TTL_SECS: u64 = 24 * 60 * 60;
+
+/// Refuse to use `path` if it is a symlink. Applied to the cache and spill
+/// directories so a planted symlink cannot redirect spill writes/reads to
+/// another location (audit 2026-12-08, Medium: symlink redirection).
+fn reject_symlink(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.file_type().is_symlink() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to use symlinked directory: {}",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Ensure `path` exists as a directory with mode 0700. New directories
+/// are created with 0700 from the start (DirBuilderExt::mode, so there is
+/// no window with default permissions); pre-existing directories are
+/// tightened to 0700 and a failure to do so is propagated — a directory we
+/// cannot make owner-only must not silently receive spills
+/// (fact-check 0.1.2 round 1).
+fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    reject_symlink(path)?;
+    match std::fs::symlink_metadata(path) {
+        Ok(md) => {
+            if !md.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("cache path is not a directory: {}", path.display()),
+                ));
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // DirBuilder::create_dir_all is private; recursive create is
+            // the public equivalent and applies the mode to every
+            // directory it creates (fact-check 0.1.2 round 2).
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(path)?;
+        }
+        Err(e) => return Err(e),
+    }
+    // Re-check after creation/tightening in case a component changed.
+    reject_symlink(path)
+}
+
+/// Create the spill directory (and its cache parent) with owner-only
+/// permissions, refusing symlinked components. Returns the spill dir.
+fn ensure_spill_dir() -> std::io::Result<PathBuf> {
+    let cache = cache_dir();
+    let dir = spill_dir();
+    ensure_private_dir(&cache)?;
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+/// True when `name` matches the exact spill filename shape this tool
+/// generates: `out-<millis>-<pid>-<seq>-<16 hex>.txt`. Pruning must only
+/// ever touch files in this reserved namespace (fact-check 0.1.2 round 1).
+fn is_spill_filename(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("out-")
+        .and_then(|n| n.strip_suffix(".txt"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('-').collect();
+    if parts.len() != 4 {
+        return false;
+    }
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(parts[0])
+        && digits(parts[1])
+        && digits(parts[2])
+        && parts[3].len() == 16
+        && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Delete spill files (exact generated names only, regular files only)
+/// older than SPILL_TTL_SECS. Other files in the directory — including
+/// look-alike names and symlinks — are never touched. Best effort.
+fn prune_expired_spills(dir: &std::path::Path) {
+    let now = SystemTime::now();
+    let ttl = std::time::Duration::from_secs(SPILL_TTL_SECS);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_spill_filename(&name) {
+            continue;
+        }
+        // DirEntry::metadata does not follow symlinks; requiring a regular
+        // file means a planted symlink is neither judged nor unlinked here.
+        if let Ok(md) = entry.metadata() {
+            if !md.is_file() {
+                continue;
+            }
+            if let Ok(modified) = md.modified() {
+                let expired = now
+                    .duration_since(modified)
+                    .map(|d| d > ttl)
+                    .unwrap_or(false);
+                if expired {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
 /// Save full text as a spill file and return its id (file stem) and path.
 /// The id combines time, pid, a process-local sequence and random bytes,
 /// and the file is created with O_EXCL so concurrent processes sharing one
@@ -50,8 +172,9 @@ pub fn spill_dir() -> PathBuf {
 /// (fact-check round 1, finding 4).
 pub fn save_spill(text: &str) -> std::io::Result<(String, PathBuf)> {
     use std::io::Write;
-    let dir = spill_dir();
-    std::fs::create_dir_all(&dir)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = ensure_spill_dir()?;
+    prune_expired_spills(&dir);
     let mut rand = [0u8; 8];
     {
         use std::io::Read;
@@ -78,6 +201,9 @@ pub fn save_spill(text: &str) -> std::io::Result<(String, PathBuf)> {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            // Owner-only: spills hold full command transcripts, which may
+            // contain sensitive output (audit 2026-12-08, Medium).
+            .mode(0o600)
             .open(&path)
         {
             Ok(mut f) => {
@@ -97,12 +223,39 @@ pub fn save_spill(text: &str) -> std::io::Result<(String, PathBuf)> {
     ))
 }
 
-pub fn load_spill(id_or_path: &str) -> std::io::Result<String> {
-    let path = if id_or_path.contains('/') {
-        PathBuf::from(id_or_path)
-    } else {
-        spill_dir().join(format!("{id_or_path}.txt"))
-    };
+/// Load a spill file by its id only. Ids are the file stems returned by
+/// `save_spill`; anything containing a path separator (or otherwise not a
+/// plain id) is rejected, so `get` cannot be used as a general file reader
+/// (audit 2026-12-08, Low).
+pub fn load_spill(id: &str) -> std::io::Result<String> {
+    if id.is_empty()
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+        || id == "."
+        || id == ".."
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid spill id '{id}': ids do not contain path separators"),
+        ));
+    }
+    let dir = spill_dir();
+    // Check the cache parent too: symlink_metadata on `dir` alone still
+    // resolves a symlinked parent component (fact-check 0.1.2 round 1).
+    reject_symlink(&cache_dir())?;
+    reject_symlink(&dir)?;
+    let path = dir.join(format!("{id}.txt"));
+    // A planted symlink at the spill location must not redirect the read.
+    match std::fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to read symlinked spill file: {}", path.display()),
+            ));
+        }
+        _ => {}
+    }
     std::fs::read_to_string(path)
 }
 
@@ -837,6 +990,135 @@ mod tests {
         assert_ne!(a, b);
         assert_eq!(load_spill(&a).unwrap(), "one");
         assert_eq!(load_spill(&b).unwrap(), "two");
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn fresh_cache_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-linux-test-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_CACHE_HOME", &dir);
+        dir
+    }
+
+    #[test]
+    fn spill_file_and_dirs_are_owner_only() {
+        let _guard = CACHE_LOCK.lock().unwrap();
+        let base = fresh_cache_dir("perms");
+        let (id, path) = save_spill("secret transcript").unwrap();
+        assert_eq!(mode_of(&path), 0o600, "spill file mode");
+        assert_eq!(mode_of(&spill_dir()), 0o700, "spill dir mode");
+        assert_eq!(mode_of(&cache_dir()), 0o700, "cache dir mode");
+        assert_eq!(load_spill(&id).unwrap(), "secret transcript");
+        // A pre-existing loose directory is tightened on the next save.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spill_dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        save_spill("second").unwrap();
+        assert_eq!(mode_of(&spill_dir()), 0o700, "pre-existing dir tightened");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_rejects_symlinked_cache_dir_and_spill_file() {
+        let _guard = CACHE_LOCK.lock().unwrap();
+        // Case 1: cache dir is a symlink to a tree with readable content.
+        let base = fresh_cache_dir("loadlink");
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(target.join("outputs")).unwrap();
+        std::fs::write(target.join("outputs").join("out-x.txt"), "planted").unwrap();
+        std::os::unix::fs::symlink(&target, base.join("fastsh-linux")).unwrap();
+        let err = load_spill("out-x").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Case 2: the spill file itself is a symlink.
+        let base = fresh_cache_dir("filelink");
+        let (id, path) = save_spill("real").unwrap();
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&secret, &path).unwrap();
+        let err = load_spill(&id).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spill_rejects_symlinked_outputs_dir() {
+        let _guard = CACHE_LOCK.lock().unwrap();
+        let base = fresh_cache_dir("outlink");
+        std::fs::create_dir_all(base.join("fastsh-linux")).unwrap();
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, base.join("fastsh-linux").join("outputs")).unwrap();
+        let err = save_spill("must not land in the target").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spill_rejects_symlinked_cache_dir() {
+        let _guard = CACHE_LOCK.lock().unwrap();
+        let base = fresh_cache_dir("symlink");
+        // Plant a symlink where the tool's cache dir would be created.
+        let target = base.join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, base.join("fastsh-linux")).unwrap();
+        let err = save_spill("must not land in the target").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        // Nothing may have been written through the link.
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spill_prunes_only_expired_spill_files() {
+        let _guard = CACHE_LOCK.lock().unwrap();
+        let base = fresh_cache_dir("expiry");
+        let dir = ensure_spill_dir().unwrap();
+        let old_spill = dir.join("out-1-2-3-0123456789abcdef.txt");
+        std::fs::write(&old_spill, "old").unwrap();
+        let other = dir.join("keep.txt");
+        std::fs::write(&other, "not a spill").unwrap();
+        // Look-alike name outside the generated namespace must survive too.
+        let lookalike = dir.join("out-notes.txt");
+        std::fs::write(&lookalike, "mine").unwrap();
+        // A fresh, conforming spill must survive pruning.
+        let fresh_spill = dir.join("out-9-9-9-0123456789abcdef.txt");
+        std::fs::write(&fresh_spill, "fresh").unwrap();
+        let old_time = SystemTime::now() - std::time::Duration::from_secs(SPILL_TTL_SECS + 3600);
+        for p in [&old_spill, &other, &lookalike] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+        save_spill("fresh").unwrap();
+        assert!(!old_spill.exists(), "expired spill must be pruned");
+        assert!(other.exists(), "non-spill files must never be pruned");
+        assert!(lookalike.exists(), "look-alike names must never be pruned");
+        assert!(fresh_spill.exists(), "fresh spills must survive pruning");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_spill_rejects_paths() {
+        let _guard = CACHE_LOCK.lock().unwrap();
+        let _base = fresh_cache_dir("loadid");
+        for bad in ["/etc/passwd", "../secret", "a/b", "..", ".", "", "x\\y", "a\0b"] {
+            let err = load_spill(bad).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::InvalidInput,
+                "id {bad:?} must be rejected as a path, got {err}"
+            );
+        }
     }
 
     #[test]

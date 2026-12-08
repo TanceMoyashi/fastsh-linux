@@ -699,7 +699,7 @@ pub fn format_output(
                 "\n[spill id: {id} — retrieve: `fastsh-linux get {id} --lines A-B | --find \"...\" | --section \"...\"`]"
             );
             if budget_bytes <= footer.len() + 16 {
-                let card = format!("[{raw_bytes}B output spilled] {footer}");
+                let card = format!("{footer}\n[{raw_bytes}B output spilled]");
                 return (
                     truncate_utf8_fence_safe(&card, budget_bytes),
                     raw_bytes,

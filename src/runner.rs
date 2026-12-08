@@ -87,7 +87,7 @@ pub(crate) fn peek_exit(pid: u32) -> Option<i32> {
         }
         // si_status() is the exit status for CLD_EXITED, or the signal
         // number for CLD_KILLED / CLD_DUMPED.
-        if info.si_code() == libc::CLD_EXITED {
+        if info.si_code == libc::CLD_EXITED {
             Some(info.si_status())
         } else {
             Some(-1)

@@ -1,8 +1,8 @@
 // Minimal in-memory session manager. The tool interface follows upstream
 // fastsh src/session.rs at commit 57e79e390f929c9c7e908726b9a6d6493b14c919
 // (MIT, Copyright (c) 2026 fastsh contributors — see LICENSE-MIT-upstream).
-// This reduced implementation supports wait_for and list. Root fencing and
-// upstream's initial output cap remain unimplemented. See PORTING.md.
+// This implementation caps each output drain and retains unread bytes.
+// See PORTING.md.
 
 use regex::Regex;
 use std::collections::HashMap;
@@ -79,7 +79,7 @@ impl SessionManager {
 
     #[cfg(test)]
     fn start(&self, cmd: &str, cwd: Option<&str>) -> Result<String, String> {
-        self.start_with_wait(cmd, cwd, None, None)
+        self.start_with_wait(cmd, cwd, None, None, usize::MAX)
     }
 
     pub fn start_with_wait(
@@ -88,11 +88,12 @@ impl SessionManager {
         cwd: Option<&str>,
         condition: Option<&WaitFor>,
         timeout_ms: Option<u64>,
+        output_cap: usize,
     ) -> Result<String, String> {
         let (id, pid) = self.spawn(cmd, cwd)?;
         let mut message = format!("session {id} started (pid {pid})");
         if let Some(condition) = condition {
-            let output = self.wait_for(&id, condition, timeout_ms)?;
+            let output = self.wait_for(&id, condition, timeout_ms, output_cap)?;
             if !output.is_empty() {
                 append_line(&mut message, &output);
             }
@@ -197,12 +198,17 @@ impl SessionManager {
         Ok((id, pid))
     }
 
-    pub fn read(&self, id: &str, wait_ms: Option<u64>) -> Result<String, String> {
+    pub fn read(
+        &self,
+        id: &str,
+        wait_ms: Option<u64>,
+        output_cap: usize,
+    ) -> Result<String, String> {
         // Optional brief wait for output to arrive.
         if let Some(w) = wait_ms {
             std::thread::sleep(std::time::Duration::from_millis(w.min(10_000)));
         }
-        self.drain(id, false).map(|(data, _)| data)
+        self.drain(id, false, output_cap).map(|(data, _)| data)
     }
 
     pub fn wait_for(
@@ -210,6 +216,7 @@ impl SessionManager {
         id: &str,
         condition: &WaitFor,
         timeout_ms: Option<u64>,
+        output_cap: usize,
     ) -> Result<String, String> {
         let cap = timeout_ms.unwrap_or(10_000).min(30_000);
         let deadline = Instant::now() + Duration::from_millis(cap);
@@ -259,7 +266,7 @@ impl SessionManager {
                     .saturating_duration_since(now),
             );
         };
-        let (mut output, exited) = self.drain(id, true)?;
+        let (mut output, exited) = self.drain(id, true, output_cap)?;
         if timed_out && !exited {
             append_line(
                 &mut output,
@@ -269,7 +276,12 @@ impl SessionManager {
         Ok(output)
     }
 
-    fn drain(&self, id: &str, wait_for_readers: bool) -> Result<(String, bool), String> {
+    fn drain(
+        &self,
+        id: &str,
+        wait_for_readers: bool,
+        output_cap: usize,
+    ) -> Result<(String, bool), String> {
         let map = self.sessions.lock().unwrap();
         let s = map
             .get(id)
@@ -291,13 +303,40 @@ impl SessionManager {
         // the same lock: reader threads can only drop bytes while holding
         // this mutex, so the flag can never describe a later batch
         // (fact-check 0.1.2 round 1).
-        let (mut data, was_truncated) = {
+        let (mut data, was_truncated, remaining) = {
             let mut b = s.buffer.lock().unwrap();
-            let d = String::from_utf8_lossy(&b).into_owned();
-            b.clear();
+            let mut data = String::new();
+            let mut consumed = 0;
+            // Look ahead far enough to recognize a character crossing the cap.
+            let end = b.len().min(output_cap.saturating_add(3));
+            for chunk in b[..end].utf8_chunks() {
+                let valid = chunk.valid();
+                let keep = crate::digest::floor_char_boundary(valid, output_cap - data.len());
+                data.push_str(&valid[..keep]);
+                consumed += keep;
+                if keep < valid.len() {
+                    break;
+                }
+                if !chunk.invalid().is_empty() {
+                    if output_cap - data.len() < '�'.len_utf8() {
+                        break;
+                    }
+                    data.push('�');
+                    consumed += chunk.invalid().len();
+                }
+            }
+            b.drain(..consumed);
             let t = s.truncated.swap(false, Ordering::SeqCst);
-            (d, t)
+            (data, t, b.len())
         };
+        if remaining > 0 {
+            append_line(
+                &mut data,
+                &format!(
+                "[output truncated at {output_cap}B response cap; {remaining}B remain buffered]"
+            ),
+            );
+        }
         if was_truncated {
             append_line(&mut data, &format!(
                 "[output truncated: session buffer hit the {}-byte capture cap; excess bytes were dropped]",
@@ -406,10 +445,28 @@ mod tests {
         let id = "s1";
         m.write(id, "hello session\n").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let out = m.read(id, None).unwrap();
+        let out = m.read(id, None, usize::MAX).unwrap();
         assert!(out.contains("hello session"), "got: {out}");
         assert!(m.kill(id).unwrap().contains("killed"));
-        assert!(m.read(id, None).is_err());
+        assert!(m.read(id, None, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn response_cap_preserves_unread_utf8_output() {
+        let sessions = SessionManager::new();
+        sessions.start("printf 'abéxyz'", None).unwrap();
+        let condition = WaitFor::parse("xyz").unwrap();
+        let first = sessions.wait_for("s1", &condition, None, 3).unwrap();
+        assert_eq!(first.lines().next(), Some("ab"));
+        assert!(
+            first.contains("3B response cap; 5B remain buffered"),
+            "{first}"
+        );
+
+        let second = sessions.read("s1", None, 5).unwrap();
+        assert_eq!(second.lines().next(), Some("éxyz"));
+        assert!(!second.contains("remain buffered"), "{second}");
+        sessions.kill("s1").unwrap();
     }
 
     #[test]
@@ -426,7 +483,7 @@ mod tests {
         // the excess (~2 MB) must be dropped by the reader threads. Only
         // then drain once and check the bound and the marker.
         std::thread::sleep(std::time::Duration::from_secs(3));
-        let out = m.read(id, None).unwrap();
+        let out = m.read(id, None, usize::MAX).unwrap();
         assert!(
             out.len() <= crate::runner::MAX_CAPTURE_BYTES + 4096,
             "buffer must stay bounded, got {} bytes",
@@ -439,7 +496,7 @@ mod tests {
         );
         // The producer has finished by now: the exit must be reported, and
         // the truncation marker must not repeat on a later read.
-        let out2 = m.read(id, None).unwrap();
+        let out2 = m.read(id, None, usize::MAX).unwrap();
         assert!(
             out.contains("[session s1 exited]") || out2.contains("[session s1 exited]"),
             "producer completion not reported: {out2:.100}"
@@ -451,7 +508,13 @@ mod tests {
         let _ = m.kill(id);
     }
     fn call(manager: &SessionManager, args: serde_json::Value) -> (String, bool) {
-        crate::call_tool(manager, "session", &args).unwrap()
+        crate::call_tool(
+            manager,
+            "session",
+            &args,
+            crate::digest::DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -467,7 +530,7 @@ mod tests {
             }),
         );
         let listed = m.list();
-        let remainder = m.read("s1", None);
+        let remainder = m.read("s1", None, usize::MAX);
         m.kill_all();
         assert!(!failed, "{out}");
         assert!(out.starts_with("session s1 started (pid "), "{out}");

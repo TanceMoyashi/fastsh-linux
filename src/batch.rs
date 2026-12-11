@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
-const MAX_PARALLEL: usize = 16;
+const MAX_CONCURRENCY: usize = 32;
+const FALLBACK_CONCURRENCY: usize = 16;
 const MAX_OUT_BYTES: usize = 16 * 1024;
 
 pub(crate) struct BatchJob {
@@ -33,7 +34,28 @@ impl BatchJob {
     }
 }
 
-pub(crate) fn parse(args: &Value) -> Result<Vec<BatchJob>, String> {
+#[derive(Clone, Copy)]
+pub(crate) struct BatchOptions {
+    max_concurrency: usize,
+    fail_fast: bool,
+}
+
+impl BatchOptions {
+    pub(crate) fn new(max_concurrency: Option<i128>, fail_fast: bool) -> Self {
+        let max_concurrency = match max_concurrency {
+            Some(n) => n.clamp(1, MAX_CONCURRENCY as i128) as usize,
+            None => std::thread::available_parallelism()
+                .map(|n| n.get().min(MAX_CONCURRENCY))
+                .unwrap_or(FALLBACK_CONCURRENCY),
+        };
+        Self {
+            max_concurrency,
+            fail_fast,
+        }
+    }
+}
+
+pub(crate) fn parse(args: &Value) -> Result<(Vec<BatchJob>, BatchOptions), String> {
     fn strings(value: &Value, field: &str) -> Result<Vec<String>, String> {
         let entries = value
             .as_array()
@@ -96,7 +118,21 @@ pub(crate) fn parse(args: &Value) -> Result<Vec<BatchJob>, String> {
     if jobs.is_empty() {
         return Err("provide at least one command in `cmds` or `jobs`".into());
     }
-    Ok(jobs)
+    let max_concurrency = match args.get("max_concurrency") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from))
+                .ok_or("`max_concurrency` must be an integer")?,
+        ),
+    };
+    let fail_fast = match args.get("fail_fast") {
+        None | Some(Value::Null) => false,
+        Some(value) => value.as_bool().ok_or("`fail_fast` must be a boolean")?,
+    };
+    Ok((jobs, BatchOptions::new(max_concurrency, fail_fast)))
 }
 
 struct Graph {
@@ -230,18 +266,27 @@ pub(crate) fn execute(
     jobs: &[BatchJob],
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
+    options: BatchOptions,
 ) -> Result<Vec<JobOutput>, String> {
     let mut graph = Graph::new(jobs)?;
     let mut ready = ready_jobs(&graph.pending);
     let mut results: Vec<Option<JobOutput>> = (0..jobs.len()).map(|_| None).collect();
     let mut exports = vec![Vec::new(); jobs.len()];
     let mut files = OutputFiles::default();
+    let mut first_failure = None;
 
     std::thread::scope(|scope| {
         let (tx, rx) = mpsc::channel();
         let mut running = 0;
         while !ready.is_empty() || running > 0 {
-            while running < MAX_PARALLEL {
+            let mut completed = None;
+            while first_failure.is_none() && running < options.max_concurrency {
+                if options.fail_fast && running > 0 {
+                    completed = rx.try_recv().ok();
+                    if completed.is_some() {
+                        break;
+                    }
+                }
                 let Some(idx) = ready.pop_front() else { break };
                 let job = &jobs[idx];
                 if let Some(&dep) = graph.after[idx]
@@ -298,7 +343,10 @@ pub(crate) fn execute(
             if running == 0 {
                 break;
             }
-            let (idx, mut output) = rx.recv().unwrap();
+            let (idx, mut output) = completed.unwrap_or_else(|| rx.recv().unwrap());
+            if options.fail_fast && output.code != 0 {
+                first_failure.get_or_insert(idx);
+            }
             running -= 1;
             if let (Some(id), Some(stdout)) = (jobs[idx].id.as_deref(), output.stdout.take()) {
                 let referenced = !graph.dependents[idx].is_empty();
@@ -311,16 +359,39 @@ pub(crate) fn execute(
                     let value = trimmed[..end].replace('\0', "�");
                     let end = digest::floor_char_boundary(&value, MAX_OUT_BYTES.min(value.len()));
                     exports[idx].push((format!("OUT_{id}"), value[..end].to_owned()));
-                    if let Ok(path) = files.save(&stdout) {
-                        exports[idx].push((format!("FILE_{id}"), path));
+                    if first_failure.is_none() {
+                        if let Ok(path) = files.save(&stdout) {
+                            exports[idx].push((format!("FILE_{id}"), path));
+                        }
                     }
                 }
             }
             results[idx] = Some(output);
-            release(&mut graph.pending, &mut ready, &graph.dependents[idx]);
+            if first_failure.is_some() {
+                ready.clear();
+            } else {
+                release(&mut graph.pending, &mut ready, &graph.dependents[idx]);
+            }
         }
         Ok::<_, String>(())
     })?;
+
+    if let Some(idx) = first_failure {
+        let number = idx + 1;
+        let label = match jobs[idx].id.as_deref() {
+            Some(id) => format!("{number} (id {id})"),
+            None => number.to_string(),
+        };
+        for result in results.iter_mut().filter(|result| result.is_none()) {
+            *result = Some(JobOutput {
+                body: format!("skipped: fail_fast — cancelled after job {label} failed"),
+                code: 1,
+                footer: "[skipped]".into(),
+                truncated: false,
+                stdout: None,
+            });
+        }
+    }
 
     Ok(results.into_iter().map(Option::unwrap).collect())
 }
@@ -336,7 +407,13 @@ mod tests {
         // The spill tests temporarily point XDG_CACHE_HOME at test fixtures.
         let _guard = digest::tests::CACHE_LOCK.lock().unwrap();
         args["max_output_bytes"] = json!(0);
-        call_tool(&SessionManager::new(), "run_batch", &args).unwrap()
+        call_tool(
+            &SessionManager::new(),
+            "run_batch",
+            &args,
+            digest::DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+        )
+        .unwrap()
     }
 
     #[test]
@@ -456,9 +533,14 @@ mod tests {
             json!({"cmd": "true", "timeout_ms": "slow"}),
         ] {
             assert_eq!(
-                call_tool(&SessionManager::new(), "run_batch", &json!({"jobs": [job]}))
-                    .unwrap_err()
-                    .0,
+                call_tool(
+                    &SessionManager::new(),
+                    "run_batch",
+                    &json!({"jobs": [job]}),
+                    digest::DEFAULT_BATCH_MAX_OUTPUT_BYTES
+                )
+                .unwrap_err()
+                .0,
                 -32602
             );
         }
@@ -510,19 +592,169 @@ mod tests {
     }
 
     #[test]
+    fn options_clamp_concurrency_and_validate_types() {
+        for (value, expected) in [
+            (json!(-1), 1),
+            (json!(0), 1),
+            (json!(100), 32),
+            (json!(u64::MAX), 32),
+        ] {
+            let (_, options) = parse(&json!({"cmds": [":"], "max_concurrency": value})).unwrap();
+            assert_eq!(options.max_concurrency, expected);
+            assert!(!options.fail_fast);
+        }
+        let (_, options) = parse(&json!({"cmds": [":"], "fail_fast": true})).unwrap();
+        assert!((1..=32).contains(&options.max_concurrency));
+        assert!(options.fail_fast);
+
+        for args in [
+            json!({"cmds": [":"], "max_concurrency": 1.5}),
+            json!({"cmds": [":"], "max_concurrency": "2"}),
+            json!({"cmds": [":"], "fail_fast": 1}),
+        ] {
+            let error = call_tool(&SessionManager::new(), "run_batch", &args, 8_800).unwrap_err();
+            assert_eq!(error.0, -32602);
+        }
+    }
+
+    #[test]
+    fn concurrency_limit_controls_parallel_execution() {
+        let mut args =
+            json!({"cmds": ["sleep 0.3", "sleep 0.3", "sleep 0.3"], "max_concurrency": 1});
+        let (jobs, options) = parse(&args).unwrap();
+        let start = Instant::now();
+        assert!(execute(&jobs, None, None, options)
+            .unwrap()
+            .iter()
+            .all(|out| out.code == 0));
+        let serial = start.elapsed();
+        assert!(serial >= Duration::from_millis(850), "{serial:?}");
+
+        args["max_concurrency"] = json!(3);
+        let (jobs, options) = parse(&args).unwrap();
+        let start = Instant::now();
+        assert!(execute(&jobs, None, None, options)
+            .unwrap()
+            .iter()
+            .all(|out| out.code == 0));
+        let parallel = start.elapsed();
+        assert!(parallel < serial, "{parallel:?} vs {serial:?}");
+    }
+
+    #[test]
+    fn fail_fast_cancels_serial_queue() {
+        let mut args = json!({
+            "cmds": ["exit 7", "sleep 0.5; echo second ran", "sleep 0.5; echo third ran"],
+            "max_concurrency": 1,
+            "fail_fast": true
+        });
+        let (jobs, options) = parse(&args).unwrap();
+        let start = Instant::now();
+        let cancelled = execute(&jobs, None, None, options).unwrap();
+        let cancelled_elapsed = start.elapsed();
+        assert_eq!(cancelled[0].code, 7);
+        for output in &cancelled[1..] {
+            assert_eq!(output.code, 1);
+            assert_eq!(output.footer, "[skipped]");
+            assert!(output
+                .body
+                .contains("fail_fast — cancelled after job 1 failed"));
+        }
+
+        args["fail_fast"] = json!(false);
+        let (jobs, options) = parse(&args).unwrap();
+        let start = Instant::now();
+        let completed = execute(&jobs, None, None, options).unwrap();
+        assert!(cancelled_elapsed < start.elapsed());
+        assert_eq!(completed[0].code, 7);
+        assert_eq!(completed[1].body.trim(), "second ran");
+        assert_eq!(completed[2].body.trim(), "third ran");
+        assert!(completed[1..].iter().all(|out| out.code == 0));
+    }
+
+    #[test]
+    fn fail_fast_leaves_running_jobs_and_cancels_after_any_dependents() {
+        let (text, failed) = batch(json!({
+            "jobs": [
+                {"id": "bad", "cmd": "sleep 0.1; exit 7"},
+                {"cmd": "sleep 0.4; echo running job finished"},
+                {"cmd": "echo queued job ran"},
+                {"cmd": "echo dependent job ran", "after_any": ["bad"]}
+            ],
+            "max_concurrency": 2,
+            "fail_fast": true
+        }));
+        assert!(failed, "{text}");
+        assert!(text.contains("running job finished"), "{text}");
+        assert!(!text.contains("queued job ran"), "{text}");
+        assert!(!text.contains("dependent job ran"), "{text}");
+        assert_eq!(
+            text.matches("fail_fast — cancelled after job 1 (id bad) failed")
+                .count(),
+            2
+        );
+        assert_eq!(text.matches("[skipped]").count(), 2);
+    }
+
+    #[test]
+    fn fail_fast_cancels_queued_jobs_after_timeout() {
+        let (text, failed) = batch(json!({
+            "cmds": [":"],
+            "jobs": [
+                {"id": "1", "cmd": "sleep 2", "timeout_ms": 50},
+                {"cmd": "echo queued job ran"},
+                {"cmd": "echo dependent job ran", "after_any": ["1"]}
+            ],
+            "max_concurrency": 1,
+            "fail_fast": true
+        }));
+        assert!(failed, "{text}");
+        assert!(text.contains("[timed out — process group killed]"), "{text}");
+        assert!(!text.contains("queued job ran"), "{text}");
+        assert!(!text.contains("dependent job ran"), "{text}");
+        assert_eq!(
+            text.matches("fail_fast — cancelled after job 2 (id 1) failed")
+                .count(),
+            2,
+            "{text}"
+        );
+        assert_eq!(text.matches("[skipped]").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn plain_commands_run_in_parallel_in_input_order_with_explicit_limit() {
+        assert_plain_commands_in_input_order(
+            json!({
+                "cmds": ["sleep 1; echo first", "sleep 0.7; echo second"],
+                "max_concurrency": 2
+            }),
+            true,
+        );
+    }
+
+    #[test]
     fn plain_commands_run_in_parallel_in_input_order() {
+        let single_cpu = std::thread::available_parallelism().is_ok_and(|n| n.get() == 1);
+        assert_plain_commands_in_input_order(
+            json!({"cmds": ["sleep 1; echo first", "sleep 0.7; echo second"]}),
+            !single_cpu,
+        );
+    }
+
+    fn assert_plain_commands_in_input_order(args: Value, expect_parallel: bool) {
         // Do not include time waiting for other tests' cache fixtures.
         let _guard = digest::tests::CACHE_LOCK.lock().unwrap();
         let start = Instant::now();
         let (text, failed) = call_tool(
             &SessionManager::new(),
             "run_batch",
-            &json!({
-                "cmds": ["sleep 1; echo first", "sleep 1; echo second"]
-            }),
+            &args,
+            digest::DEFAULT_BATCH_MAX_OUTPUT_BYTES,
         )
         .unwrap();
-        assert!(start.elapsed() < Duration::from_millis(1800));
+        if expect_parallel {
+            assert!(start.elapsed() < Duration::from_millis(1500));
+        }
         assert!(!failed, "{text}");
         assert!(text.starts_with("=== job 1 ===\nfirst\n"), "{text}");
         assert!(text.contains("=== job 2 ===\nsecond\n"), "{text}");

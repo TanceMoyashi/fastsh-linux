@@ -117,12 +117,13 @@ fn do_run(
 
 fn do_batch(
     jobs: &[batch::BatchJob],
+    options: batch::BatchOptions,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
     budget: usize,
     compact: bool,
 ) -> (String, bool) {
-    let results = match batch::execute(jobs, cwd, timeout_ms) {
+    let results = match batch::execute(jobs, cwd, timeout_ms, options) {
         Ok(results) => results,
         Err(e) => return (format!("[error] {e}"), true),
     };
@@ -161,6 +162,7 @@ fn do_batch(
 fn do_session(
     sessions: &SessionManager,
     action: &str,
+    output_cap: usize,
     id: Option<&str>,
     cmd: Option<&str>,
     cwd: Option<&str>,
@@ -175,13 +177,13 @@ fn do_session(
         None
     };
     let read = |id| match &condition {
-        Some(condition) => sessions.wait_for(id, condition, timeout_ms),
-        None => sessions.read(id, wait_ms),
+        Some(condition) => sessions.wait_for(id, condition, timeout_ms, output_cap),
+        None => sessions.read(id, wait_ms, output_cap),
     };
     match action {
         "start" => {
             let cmd = cmd.ok_or("session start requires `cmd`")?;
-            sessions.start_with_wait(cmd, cwd, condition.as_ref(), timeout_ms)
+            sessions.start_with_wait(cmd, cwd, condition.as_ref(), timeout_ms, output_cap)
         }
         "read" => {
             let id = id.ok_or("session read requires `id`")?;
@@ -260,7 +262,7 @@ fn tool_schemas() -> Value {
                     "cwd": {"type": "string", "description": "Optional working directory"},
                     "timeout_ms": {"type": "integer", "description": "Optional timeout in milliseconds (0 disables; default 60000)"},
                     "compact": {"type": "boolean", "description": "Fold repetitive build/test chatter (default false)"},
-                    "max_output_bytes": {"type": "integer", "description": "Max response bytes before distillation/spill (default 16384; 0 disables)"}
+                    "max_output_bytes": {"type": "integer", "description": "Max response bytes before distillation/spill (default negotiated from the client: 16384 for large-response hosts, 8800 otherwise; 0 disables)"}
                 },
                 "required": ["cmd"]
             }
@@ -290,13 +292,15 @@ fn tool_schemas() -> Value {
                     "cwd": {"type": "string", "description": "Optional working directory for all commands"},
                     "timeout_ms": {"type": "integer", "description": "Optional per-command timeout in milliseconds"},
                     "max_output_bytes": {"type": "integer", "description": "Total batch response byte cap (default 8800; 0 disables)"},
+                    "max_concurrency": {"type": "integer", "description": "Maximum concurrent jobs (defaults to available CPU count, capped at 32; fallback 16)"},
+                    "fail_fast": {"type": "boolean", "description": "Cancel unstarted jobs after the first failure (default false)"},
                     "compact": {"type": "boolean", "description": "Fold repetitive chatter (default false)"}
                 }
             }
         },
         {
             "name": "session",
-            "description": "Manage long-running background processes or REPL sessions (start, read, write, kill, list).",
+            "description": "Manage long-running background processes or REPL sessions (start, read, write, kill, list). Start, read, and write responses are capped at the client-negotiated default budget (16384 bytes for large-response hosts, 8800 bytes otherwise). Output beyond the cap remains buffered for the next read.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -322,6 +326,7 @@ fn call_tool(
     sessions: &SessionManager,
     name: &str,
     args: &Value,
+    negotiated_budget: usize,
 ) -> Result<(String, bool), (i64, String)> {
     let invalid = |msg: &str| Err((-32602, msg.to_string()));
     if !args.is_object() {
@@ -358,7 +363,7 @@ fn call_tool(
             };
             let budget = typed_u64("max_output_bytes")?
                 .map(|v| v as usize)
-                .unwrap_or(DEFAULT_RUN_MAX_OUTPUT_BYTES);
+                .unwrap_or(negotiated_budget);
             let (text, code) = do_run(
                 cmd,
                 typed_str("cwd")?,
@@ -369,12 +374,13 @@ fn call_tool(
             Ok((text, code != 0))
         }
         "run_batch" => {
-            let jobs = batch::parse(args).map_err(|e| (-32602, e))?;
+            let (jobs, options) = batch::parse(args).map_err(|e| (-32602, e))?;
             let budget = typed_u64("max_output_bytes")?
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
             let (text, fail) = do_batch(
                 &jobs,
+                options,
                 typed_str("cwd")?,
                 typed_u64("timeout_ms")?,
                 budget,
@@ -403,6 +409,7 @@ fn call_tool(
             match do_session(
                 sessions,
                 action,
+                negotiated_budget,
                 typed_str("id")?,
                 typed_str("cmd")?,
                 typed_str("cwd")?,
@@ -426,6 +433,7 @@ fn run_mcp() {
     let stdout = std::io::stdout();
     let supported_versions = ["2024-11-05", "2025-03-26"];
     let mut line = String::new();
+    let mut negotiated_budget = DEFAULT_BATCH_MAX_OUTPUT_BYTES;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -482,6 +490,10 @@ fn run_mcp() {
         };
         let response: Value = match method {
             "initialize" => {
+                negotiated_budget = digest::host_default_run_mtu(
+                    req.pointer("/params/clientInfo/name")
+                        .and_then(Value::as_str),
+                );
                 let requested = req
                     .pointer("/params/protocolVersion")
                     .and_then(|v| v.as_str())
@@ -519,7 +531,7 @@ fn run_mcp() {
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match call_tool(&sessions, name, &args) {
+                match call_tool(&sessions, name, &args, negotiated_budget) {
                     Ok((text, is_error)) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -558,7 +570,7 @@ fn reply(stdout: &std::io::Stdout, resp: Value) {
 // ---------------------------------------------------------------------------
 
 fn usage() -> &'static str {
-    "fastsh-linux — Linux port of fastsh (MCP command runner with smart output distillation)\n\nUSAGE:\n  fastsh-linux                Start the MCP stdio server (same as `mcp`)\n  fastsh-linux mcp            Start the MCP stdio server\n  fastsh-linux run <cmd> [--cwd DIR] [--timeout-ms N] [--max-output-bytes N] [--compact]\n  fastsh-linux run_batch <cmd> [<cmd> ...] [--cwd DIR] [--timeout-ms N] [--max-output-bytes N]\n  fastsh-linux get <id> [--lines A-B | --find PAT | --section NAME]   (spill id only; paths are rejected)\n  fastsh-linux doctor         Quick self-measurement (shell spawn + digest)\n  fastsh-linux --version\n"
+    "fastsh-linux — Linux port of fastsh (MCP command runner with smart output distillation)\n\nUSAGE:\n  fastsh-linux                Start the MCP stdio server (same as `mcp`)\n  fastsh-linux mcp            Start the MCP stdio server\n  fastsh-linux run <cmd> [--cwd DIR] [--timeout-ms N] [--max-output-bytes N] [--compact]\n  fastsh-linux run_batch <cmd> [<cmd> ...] [--cwd DIR] [--timeout-ms N] [--max-output-bytes N] [--max-concurrency N] [--fail-fast]\n  fastsh-linux get <id> [--lines A-B | --find PAT | --section NAME]   (spill id only; paths are rejected)\n  fastsh-linux doctor         Quick self-measurement (shell spawn + digest)\n  fastsh-linux --version\n"
 }
 
 fn flag_value(args: &[String], name: &str) -> Option<String> {
@@ -620,9 +632,27 @@ fn main() {
             let budget = flag_value(&argv, "--max-output-bytes")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+            let flags = &argv[1 + cmds.len()..];
+            let max_concurrency = if flags
+                .iter()
+                .any(|a| a == "--max-concurrency" || a.starts_with("--max-concurrency="))
+            {
+                match flag_value(flags, "--max-concurrency").and_then(|v| v.parse().ok()) {
+                    Some(n) => Some(n),
+                    None => {
+                        eprintln!("--max-concurrency requires an integer");
+                        std::process::exit(2);
+                    }
+                }
+            } else {
+                None
+            };
+            let options =
+                batch::BatchOptions::new(max_concurrency, flags.iter().any(|a| a == "--fail-fast"));
             let jobs: Vec<_> = cmds.into_iter().map(batch::BatchJob::anonymous).collect();
             let (text, any_fail) = do_batch(
                 &jobs,
+                options,
                 flag_value(&argv, "--cwd").as_deref(),
                 flag_value(&argv, "--timeout-ms").and_then(|v| v.parse().ok()),
                 budget,
@@ -693,14 +723,31 @@ mod tests {
     fn mcp_invalid_args_are_jsonrpc_errors() {
         let m = SessionManager::new();
         assert_eq!(
-            call_tool(&m, "run", &json!({"cmd": 42})).unwrap_err().0,
+            call_tool(
+                &m,
+                "run",
+                &json!({"cmd": 42}),
+                DEFAULT_BATCH_MAX_OUTPUT_BYTES
+            )
+            .unwrap_err()
+            .0,
             -32602
         );
-        assert_eq!(call_tool(&m, "nope", &json!({})).unwrap_err().0, -32602);
         assert_eq!(
-            call_tool(&m, "run_batch", &json!({"cmds": ["echo a", 3]}))
+            call_tool(&m, "nope", &json!({}), DEFAULT_BATCH_MAX_OUTPUT_BYTES)
                 .unwrap_err()
                 .0,
+            -32602
+        );
+        assert_eq!(
+            call_tool(
+                &m,
+                "run_batch",
+                &json!({"cmds": ["echo a", 3]}),
+                DEFAULT_BATCH_MAX_OUTPUT_BYTES
+            )
+            .unwrap_err()
+            .0,
             -32602
         );
     }
@@ -713,10 +760,51 @@ mod tests {
     }
 
     #[test]
+    fn client_identity_selects_the_run_mtu() {
+        for name in ["claude-code", "claude-desktop", "codex", "cursor"] {
+            assert_eq!(digest::host_default_run_mtu(Some(name)), 16_384, "{name}");
+        }
+        for name in [
+            Some("Claude Code"),
+            Some("antigravity"),
+            Some("opencode"),
+            Some("something-else"),
+            Some(""),
+            None,
+        ] {
+            assert_eq!(digest::host_default_run_mtu(name), 8_800, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn run_uses_negotiated_budget_unless_explicitly_overridden() {
+        let _guard = digest::tests::CACHE_LOCK.lock().unwrap();
+        let sessions = SessionManager::new();
+        let mut args = json!({"cmd": "printf '%11000s' x | tr ' ' a"});
+        let run = |args: &Value, budget| {
+            let (text, failed) = call_tool(&sessions, "run", args, budget).unwrap();
+            assert!(!failed, "{text}");
+            text
+        };
+        let prefix = "a".repeat(10_999);
+        assert!(run(&args, 8_800).len() <= 8_800);
+        assert!(run(&args, 16_384).starts_with(&prefix));
+        args["max_output_bytes"] = json!(256);
+        assert!(run(&args, 8_800).len() <= 256);
+        args["max_output_bytes"] = json!(0);
+        assert!(run(&args, 8_800).starts_with(&prefix));
+    }
+
+    #[test]
     fn mcp_run_tool_echo() {
         let m = SessionManager::new();
-        let (text, is_err) =
-            call_tool(&m, "run", &json!({"cmd": "echo mcp-ok"})).expect("valid call");
+        let (text, is_err) = call_tool(
+            &m,
+            "run",
+            &json!({"cmd": "echo mcp-ok"}),
+            DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+        )
+        .expect("valid call");
         assert!(!is_err, "{text}");
         assert!(text.contains("mcp-ok"), "{text}");
     }

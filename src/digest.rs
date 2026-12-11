@@ -26,6 +26,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
+pub fn host_default_run_mtu(client_name: Option<&str>) -> usize {
+    let name = client_name.unwrap_or_default().to_lowercase();
+    if ["claude-code", "claude-desktop", "codex", "cursor"]
+        .iter()
+        .any(|host| name.contains(host))
+    {
+        DEFAULT_RUN_MAX_OUTPUT_BYTES
+    } else {
+        DEFAULT_BATCH_MAX_OUTPUT_BYTES
+    }
+}
+
 pub const DEFAULT_DIGEST_BUDGET_BYTES: usize = DEFAULT_BATCH_MAX_OUTPUT_BYTES;
 
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);

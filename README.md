@@ -13,11 +13,12 @@
 
 ## 状態
 
-- 版: **0.1.3**（Phase 0.1。本家の版番とは独立した採番です）
+- 版: **0.2.1**（Phase 0.2。本家の版番とは独立した採番です）
+- 0.2.1 の変更点: `run_batch` は `jobs` の `after` / `after_any` による DAG 実行と `$OUT_<id>` / `$FILE_<id>` による依存ジョブの標準出力の受け渡しに対応。 `session` は正規表現または TCP ポートでの `wait_for` と `list` に対応
 - 0.1.3 の変更点（本家 v1.4.0 への追随）: 移植元を本家 v1.1.0 から **v1.4.0** の差分のうち Linux で意味のある部分に追随させた。信号行の分類を部分文字列一致から本家の `classify_signal_line`（Error／Warning／None の3値、単語境界マッチ、「0 failed」「Errors: 0」「exit code 0」をエラー扱いしないゼロ件抑制、CJK キーワード対応）に置き換え、`smart_digest` がリード範囲外のエラー行を行番号付きで優先表示し、警告は残り予算の範囲でのみ表示するようにした（本家「エラーを行を警告より優先」方針の適応）
 - 0.1.2 の変更点（2026-12-08 のソース監査で見つかった欠陥の修正）: spill ファイルを 0600 / 保存先ディレクトリを 0700 で作成し、保存のたびに24時間より古い spill を削除するようにした。キャッシュ／spill ディレクトリが symlink の場合は使用を拒否する。コマンド出力とセッション出力のキャプチャに合計 32MiB の上限を設け、超過分は捨てて結果に truncated の印を付ける（プロセスは止めない）。`get` は spill ID のみに制限し、パス指定はエラーで拒否する。`Cargo.lock` を同梱して依存バージョンを固定した
 - 簡易実測（2026-12-08、Linux サーバー上の実在出力、`run` の 16,384B 予算）: `dpkg -l` 141,484B → 6,097B（95.7%削減）、`ls -R /usr/share/doc` 132,997B → 5,975B（95.5%）、`journalctl -n 3000` 368,383B → 5,838B（98.4%）。いずれも単発の簡易測定で、環境により変わります
-- 未実装（今後のフェーズ）: `run_batch` の DAG 実行、`fetch` / `websearch` の蒸留、workspace キャッシュ、`--root` フェンス、metrics
+- 未実装（今後のフェーズ）: `fetch` / `websearch` の蒸留、workspace キャッシュ、`--root` フェンス、metrics
 
 ## 使い方
 
@@ -42,7 +43,7 @@ MCP サーバー（引数なし、または `mcp`）:
 fastsh-linux mcp   # stdio JSON-RPC
 ```
 
-公開ツールは本家と同じ **3つだけ** です: `run` / `run_batch` / `session`（start / read / write / kill）。
+公開ツールは本家と同じ **3つだけ** です: `run` / `run_batch` / `session`（start / read / write / kill / list）。
 
 spill ファイルは `~/.cache/fastsh-linux/outputs/`（`XDG_CACHE_HOME` を尊重）に、ディレクトリ 0700 / ファイル 0600 で保存されます。保存のたびに、24時間より古い spill があれば削除されます（次回保存時にまとめて掃除する方式です）。保存先が symlink の場合は安全のため使用を拒否します。`get` で使えるのは spill ID のみで、ファイルパスの直接指定はできません。
 

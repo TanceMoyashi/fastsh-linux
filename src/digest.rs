@@ -80,7 +80,7 @@ fn reject_symlink(path: &std::path::Path) -> std::io::Result<()> {
 /// tightened to 0700 and a failure to do so is propagated — a directory we
 /// cannot make owner-only must not silently receive spills
 /// (fact-check 0.1.2 round 1).
-fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     reject_symlink(path)?;
     match std::fs::symlink_metadata(path) {
@@ -1352,12 +1352,12 @@ pub fn format_output(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Tests that touch the spill cache share the process-global
     // XDG_CACHE_HOME variable, so they must not run concurrently.
-    static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn strips_csi_and_osc() {

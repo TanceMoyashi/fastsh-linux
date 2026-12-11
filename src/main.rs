@@ -7,6 +7,7 @@
 // independent implementation written directly on serde/serde_json instead of
 // the rmcp crate (rationale recorded in PORTING.md).
 
+mod batch;
 mod digest;
 mod runner;
 mod session;
@@ -51,28 +52,34 @@ fn footer(out: &runner::RunOutput) -> String {
     f
 }
 
-/// Run once and return (raw combined text, effective exit code, footer,
-/// capture-truncated flag).
-/// Presentation (digest / budget) is applied by callers so that batch mode
-/// can spill the *complete* combined transcript (fact-check round 1, #8).
+/// Capture a command once and leave output budgeting to the caller.
 fn run_raw(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
-) -> (String, i32, String, bool) {
+    env: Vec<(String, String)>,
+) -> batch::JobOutput {
     let opts = RunnerOpts {
         timeout_ms,
-        cwd: cwd.map(|s| s.to_string()),
+        cwd: cwd.map(str::to_owned),
+        env,
         ..Default::default()
     };
-    match run_command(cmd, &opts) {
-        Ok(out) => {
-            let raw = combined_output(&out);
-            let foot = footer(&out);
-            let truncated = out.output_truncated;
-            (raw, out.effective_exit_code(), foot, truncated)
-        }
-        Err(e) => (format!("run failed: {e}"), 1, "[error]".to_string(), false),
+    match runner::run_command_with_stdout(cmd, &opts) {
+        Ok((out, stdout)) => batch::JobOutput {
+            body: combined_output(&out),
+            code: out.effective_exit_code(),
+            footer: footer(&out),
+            truncated: out.output_truncated,
+            stdout: Some(stdout),
+        },
+        Err(e) => batch::JobOutput {
+            body: format!("run failed: {e}"),
+            code: 1,
+            footer: "[error]".into(),
+            truncated: false,
+            stdout: None,
+        },
     }
 }
 
@@ -83,7 +90,12 @@ fn do_run(
     budget: usize,
     compact: bool,
 ) -> (String, i32) {
-    let (raw, code, foot, _) = run_raw(cmd, cwd, timeout_ms);
+    let batch::JobOutput {
+        body: raw,
+        code,
+        footer: foot,
+        ..
+    } = run_raw(cmd, cwd, timeout_ms, Vec::new());
     // Reserve room for the status footer inside the byte budget (#9).
     // If the footer alone eats the whole budget, return just the footer
     // (a zero body budget would otherwise mean "unlimited").
@@ -104,47 +116,30 @@ fn do_run(
 }
 
 fn do_batch(
-    cmds: &[String],
+    jobs: &[batch::BatchJob],
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
     budget: usize,
     compact: bool,
 ) -> (String, bool) {
-    // Simple parallel execution in bounded waves (Phase 0.1; upstream's DAG
-    // scheduling is Phase 0.2 — see PORTING.md). Concurrency is capped so a
-    // huge batch cannot exhaust thread resources (#11).
-    const MAX_PARALLEL: usize = 16;
+    let results = match batch::execute(jobs, cwd, timeout_ms) {
+        Ok(results) => results,
+        Err(e) => return (format!("[error] {e}"), true),
+    };
+    let any_fail = results.iter().any(|out| out.code != 0);
+    let any_truncated = results.iter().any(|out| out.truncated);
     let mut combined = String::new();
-    let mut any_fail = false;
-    let mut any_truncated = false;
-    let mut idx = 0usize;
-    for wave in cmds.chunks(MAX_PARALLEL) {
-        let mut handles = Vec::new();
-        for cmd in wave {
-            let cmd = cmd.clone();
-            let cwd = cwd.map(|s| s.to_string());
-            handles.push(std::thread::spawn(move || {
-                run_raw(&cmd, cwd.as_deref(), timeout_ms)
-            }));
-        }
-        for h in handles {
-            idx += 1;
-            match h.join() {
-                Ok((raw, code, foot, truncated)) => {
-                    if code != 0 {
-                        any_fail = true;
-                    }
-                    if truncated {
-                        any_truncated = true;
-                    }
-                    let body = raw.trim_end_matches('\n');
-                    combined.push_str(&format!("=== job {idx} ===\n{body}\n{foot}\n"));
-                }
-                Err(_) => {
-                    any_fail = true;
-                    combined.push_str(&format!("=== job {idx} ===\n[thread panicked]\n"));
-                }
-            }
+    for (index, (job, out)) in jobs.iter().zip(results).enumerate() {
+        let idx = index + 1;
+        let label = match &job.id {
+            Some(id) => format!("{idx} ({id})"),
+            None => idx.to_string(),
+        };
+        let body = out.body.trim_end_matches('\n');
+        combined.push_str(&format!("=== job {label} ===\n{body}\n"));
+        if !out.footer.is_empty() {
+            combined.push_str(&out.footer);
+            combined.push('\n');
         }
     }
     let (mut rendered, _, _) = digest::format_output(combined.trim_end(), budget, compact);
@@ -171,29 +166,41 @@ fn do_session(
     cwd: Option<&str>,
     input: Option<&str>,
     wait_ms: Option<u64>,
+    wait_for: Option<&str>,
+    timeout_ms: Option<u64>,
 ) -> Result<String, String> {
+    let condition = if matches!(action, "start" | "read" | "write") {
+        wait_for.map(session::WaitFor::parse).transpose()?
+    } else {
+        None
+    };
+    let read = |id| match &condition {
+        Some(condition) => sessions.wait_for(id, condition, timeout_ms),
+        None => sessions.read(id, wait_ms),
+    };
     match action {
         "start" => {
             let cmd = cmd.ok_or("session start requires `cmd`")?;
-            sessions.start(cmd, cwd)
+            sessions.start_with_wait(cmd, cwd, condition.as_ref(), timeout_ms)
         }
         "read" => {
             let id = id.ok_or("session read requires `id`")?;
-            sessions.read(id, wait_ms)
+            read(id)
         }
         "write" => {
             let id = id.ok_or("session write requires `id`")?;
             let input = input.ok_or("session write requires `input`")?;
             let ack = sessions.write(id, input)?;
-            let rest = sessions.read(id, wait_ms)?;
+            let rest = read(id)?;
             Ok(format!("{ack}{rest}"))
         }
         "kill" => {
             let id = id.ok_or("session kill requires `id`")?;
             sessions.kill(id)
         }
+        "list" => Ok(sessions.list()),
         other => Err(format!(
-            "unknown session action '{other}' (expected start, read, write, or kill)"
+            "unknown session action '{other}' (expected start, read, write, kill, or list)"
         )),
     }
 }
@@ -260,31 +267,47 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "run_batch",
-            "description": "Run multiple independent commands in parallel and return all results together under one total byte budget (default 8800). DAG dependencies are not supported in this version.",
+            "description": "Run commands in parallel with optional DAG dependencies and return results in input order under one total byte budget (default 8800). Provide at least one command in cmds or jobs. Dependencies can share stdout via OUT_<id> and FILE_<id>.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "cmds": {"type": "array", "items": {"type": "string"}, "description": "Command strings sharing the top-level cwd"},
+                    "cmds": {"type": "array", "items": {"type": "string"}, "description": "Independent command strings sharing the top-level cwd, listed before jobs"},
+                    "jobs": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "pattern": "^[A-Za-z0-9_]+$", "description": "Optional job identifier"},
+                                "cmd": {"type": "string", "description": "Shell command"},
+                                "cwd": {"type": "string", "description": "Working directory override"},
+                                "timeout_ms": {"type": "integer", "description": "Timeout override in milliseconds"},
+                                "after": {"type": "array", "items": {"type": "string"}, "description": "Job IDs that must succeed"},
+                                "after_any": {"type": "array", "items": {"type": "string"}, "description": "Job IDs that must finish, regardless of outcome"}
+                            },
+                            "required": ["cmd"]
+                        }
+                    },
                     "cwd": {"type": "string", "description": "Optional working directory for all commands"},
                     "timeout_ms": {"type": "integer", "description": "Optional per-command timeout in milliseconds"},
                     "max_output_bytes": {"type": "integer", "description": "Total batch response byte cap (default 8800; 0 disables)"},
                     "compact": {"type": "boolean", "description": "Fold repetitive chatter (default false)"}
-                },
-                "required": ["cmds"]
+                }
             }
         },
         {
             "name": "session",
-            "description": "Manage long-running background processes or REPL sessions (start, read, write, kill).",
+            "description": "Manage long-running background processes or REPL sessions (start, read, write, kill, list).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "description": "One of: start, read, write, kill"},
+                    "action": {"type": "string", "description": "One of: start, read, write, kill, list"},
                     "id": {"type": "string", "description": "Session ID returned by start (required for read, write, kill)"},
                     "cmd": {"type": "string", "description": "Command to launch (required for start)"},
                     "cwd": {"type": "string", "description": "Optional working directory for start"},
                     "input": {"type": "string", "description": "Text to send to stdin (required for write)"},
-                    "wait_ms": {"type": "integer", "description": "Optional wait for output on read/write (max 10000)"}
+                    "wait_ms": {"type": "integer", "description": "Optional wait for output on read/write (max 10000)"},
+                    "wait_for": {"type": "string", "description": "Wait until session output matches this regex, or `port:<N>` accepts a TCP connection on 127.0.0.1, before returning (usable on start, read, write)"},
+                    "timeout_ms": {"type": "integer", "description": "Max milliseconds to wait for `wait_for` (default 10000, max 30000)"}
                 },
                 "required": ["action"]
             }
@@ -346,25 +369,12 @@ fn call_tool(
             Ok((text, code != 0))
         }
         "run_batch" => {
-            let arr = match args.get("cmds") {
-                Some(Value::Array(a)) => a,
-                _ => return invalid("run_batch requires `cmds` (array of strings)"),
-            };
-            let mut cmds: Vec<String> = Vec::new();
-            for v in arr {
-                match v.as_str() {
-                    Some(s) => cmds.push(s.to_string()),
-                    None => return invalid("`cmds` must contain only strings"),
-                }
-            }
-            if cmds.is_empty() {
-                return invalid("provide `cmds` (must not be empty)");
-            }
+            let jobs = batch::parse(args).map_err(|e| (-32602, e))?;
             let budget = typed_u64("max_output_bytes")?
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
             let (text, fail) = do_batch(
-                &cmds,
+                &jobs,
                 typed_str("cwd")?,
                 typed_u64("timeout_ms")?,
                 budget,
@@ -398,6 +408,8 @@ fn call_tool(
                 typed_str("cwd")?,
                 typed_str("input")?,
                 typed_u64("wait_ms")?,
+                typed_str("wait_for")?,
+                typed_u64("timeout_ms")?,
             ) {
                 Ok(t) => Ok((t, false)),
                 Err(e) => Ok((e, true)),
@@ -488,7 +500,7 @@ fn run_mcp() {
                         "protocolVersion": proto,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "fastsh-linux", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "Linux port of fastsh. Prefer run_batch for independent commands. Large output is distilled to a line-numbered map; retrieve exact lines from the spill file with the CLI `get` subcommand."
+                        "instructions": "Linux port of fastsh. Use run_batch for parallel commands (cmds) or dependency graphs (jobs with after or after_any). Large output is distilled to a line-numbered map; retrieve exact lines from the spill file with the CLI `get` subcommand."
                     }
                 })
             }
@@ -608,8 +620,9 @@ fn main() {
             let budget = flag_value(&argv, "--max-output-bytes")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(DEFAULT_BATCH_MAX_OUTPUT_BYTES);
+            let jobs: Vec<_> = cmds.into_iter().map(batch::BatchJob::anonymous).collect();
             let (text, any_fail) = do_batch(
-                &cmds,
+                &jobs,
                 flag_value(&argv, "--cwd").as_deref(),
                 flag_value(&argv, "--timeout-ms").and_then(|v| v.parse().ok()),
                 budget,
@@ -624,10 +637,7 @@ fn main() {
                 std::process::exit(2);
             };
             if id.contains('/') || id.contains('\\') {
-                eprintln!(
-                    "get takes a spill id only, not a path: '{id}'\n{}",
-                    usage()
-                );
+                eprintln!("get takes a spill id only, not a path: '{id}'\n{}", usage());
                 std::process::exit(2);
             }
             let text = match digest::load_spill(id) {

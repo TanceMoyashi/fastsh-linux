@@ -181,6 +181,7 @@ pub struct RunnerOpts {
     pub timeout_ms: Option<u64>,
     pub orphan_grace_ms: u64,
     pub cwd: Option<String>,
+    pub env: Vec<(String, String)>,
 }
 
 impl Default for RunnerOpts {
@@ -189,18 +190,27 @@ impl Default for RunnerOpts {
             timeout_ms: None,
             orphan_grace_ms: DEFAULT_ORPHAN_GRACE_MS,
             cwd: None,
+            env: Vec::new(),
         }
     }
 }
 
 /// Run `cmd` via `/bin/sh -c` in its own session/process group.
 pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
+    run_command_with_stdout(cmd, opts).map(|(out, _)| out)
+}
+
+pub fn run_command_with_stdout(
+    cmd: &str,
+    opts: &RunnerOpts,
+) -> std::io::Result<(RunOutput, Vec<u8>)> {
     let t0 = Instant::now();
     let timeout_ms = opts.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
         .arg(cmd)
+        .envs(opts.env.iter().map(|(key, value)| (key, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -293,17 +303,21 @@ pub fn run_command(cmd: &str, opts: &RunnerOpts) -> std::io::Result<RunOutput> {
         let _ = child.wait();
     }
 
-    let stdout = String::from_utf8_lossy(&out_sink.buf.lock().unwrap()).into_owned();
+    let stdout_bytes = std::mem::take(&mut *out_sink.buf.lock().unwrap());
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&err_sink.buf.lock().unwrap()).into_owned();
-    Ok(RunOutput {
-        stdout,
-        stderr,
-        exit_code,
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-        timed_out,
-        orphan_pipe_cut: cut && !timed_out,
-        output_truncated: capture_truncated.load(Ordering::SeqCst),
-    })
+    Ok((
+        RunOutput {
+            stdout,
+            stderr,
+            exit_code,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            timed_out,
+            orphan_pipe_cut: cut && !timed_out,
+            output_truncated: capture_truncated.load(Ordering::SeqCst),
+        },
+        stdout_bytes,
+    ))
 }
 
 #[cfg(test)]
